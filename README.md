@@ -1,16 +1,24 @@
 # NanoRTS
-NanoRTS is a real-time strategy environment written entirely in [JAX](https://github.com/google/jax). It reimplements the game of [MicroRTS](https://github.com/Farama-Foundation/MicroRTS): workers harvest resources, bases and barracks produce units, and two players fight until one is eliminated or the time limit is reached. The gameplay follows the Java engine's rules, including the order in which actions are admitted, how conflicts between units are resolved and how long each action takes.
+The NanoRTS project is a real-time strategy environment written entirely in [JAX](https://github.com/google/jax), on the game of [MicroRTS](https://github.com/Farama-Foundation/MicroRTS): workers harvest resources, bases and barracks produce units, and two players fight until one is eliminated or the time limit is reached.
 
 The whole game is a pure function, so `jit`, `vmap` and `lax.scan` work on it. Thousands of games run in parallel on one GPU.
 
-NanoRTS is a two-player [JaxMARL](https://github.com/FLAIROx/JaxMARL) environment, shaped like SMAX. It also ships:
-- a [MicroRTS-Py](https://github.com/Farama-Foundation/MicroRTS-Py) GridNet adapter (for compatibility, not recommended for speed)
-- JAX ports of 15 MicroRTS bots, including competition winners
+The package ships two editions of the game:
+
+| Edition | `make` id | Package | Rules |
+|:--|:--|:--|:--|
+| NanoRTS | `"NanoRTS"` | `nanorts.nanorts` | MicroRTS's rules, which it may extend and change |
+| NanoRTS-Classic | `"NanoRTS-Classic"` | `nanorts.nanorts_classic` | Java MicroRTS's rules, reproduced cycle for cycle: the order in which actions are admitted, how conflicts between units are resolved and how long each action takes |
+
+Today both editions play the same game. Each is a two-player [JaxMARL](https://github.com/FLAIROx/JaxMARL) environment, shaped like SMAX, and each ships:
+- JAX ports of 15 MicroRTS bots, including competition winners (Classic's are proven against the Java bots)
 - a pixel renderer that runs on the device
+
+NanoRTS-Classic also ships a [MicroRTS-Py](https://github.com/Farama-Foundation/MicroRTS-Py) GridNet adapter (for compatibility, not recommended for speed).
 
 
 # Installation
-NanoRTS needs Python 3.13 on Linux (x86_64 or aarch64). Install it from GitHub (currently not on PyPI, so install into your venv):
+The package needs Python 3.13 on Linux (x86_64 or aarch64). Install it from GitHub (currently not on PyPI, so install into your venv):
 ```
 pip install git+https://github.com/Doguhan58/NanoRTS.git
 ```
@@ -28,7 +36,7 @@ export JAX_PLATFORMS=cpu
 ```
 
 # Usage
-NanoRTS follows the JaxMARL `MultiAgentEnv` interface:
+Both editions follow the JaxMARL `MultiAgentEnv` interface:
 ```python
 import jax
 import nanorts
@@ -63,11 +71,21 @@ def sample_actions(key, mask, widths):
     return jnp.stack(factors, axis=-1).astype(jnp.int32)
 ```
 
+## Editions
+`nanorts.make` builds either edition from its id. `nanorts.map_name_to_scenario` and `nanorts.scenario_names` are NanoRTS's, and NanoRTS-Classic builds its scenarios with its own:
+```python
+from nanorts import nanorts_classic
+
+classic_scenario = nanorts_classic.map_name_to_scenario("basesWorkers8x8")
+classic_env = nanorts.make("NanoRTS-Classic", scenario=classic_scenario)
+```
+`make` refuses a scenario built by the other edition. The types and modules of an edition come from its own package: the examples below use NanoRTS's (`nanorts.nanorts...`), and NanoRTS-Classic's are the same names under `nanorts.nanorts_classic`.
+
 
 
 # The Environment
 ## Scenarios
-The maps of MicroRTS's [`maps/`](https://github.com/Farama-Foundation/MicroRTS/tree/master/maps) folder ship with the package, from 4 x 4 up to the 128 x 128 BroodWar maps, under `nanorts/maps/`. A scenario is named by its file name without `.xml`, for example `"basesWorkers12x12"`, `"GardenOfWar64x64"` or `"(4)Fortress.scxA"`, and `nanorts.scenario_names()` lists all 138.
+The maps of MicroRTS's [`maps/`](https://github.com/Farama-Foundation/MicroRTS/tree/master/maps) folder ship with the package, from 4 x 4 up to the 128 x 128 BroodWar maps, under `nanorts/maps/`, and both editions play them. A scenario is named by its file name without `.xml`, for example `"basesWorkers12x12"`, `"GardenOfWar64x64"` or `"(4)Fortress.scxA"`, and `nanorts.scenario_names()` lists all 138.
 
 The bots and the speed figures were measured on the two release maps, under `VERSION_ORIGINAL`:
 
@@ -78,7 +96,7 @@ The bots and the speed figures were measured on the two release maps, under `VER
 
 `map_name_to_scenario` takes the rules as keywords:
 ```python
-from nanorts.model import ConflictStrategy, UnitTypeTableVersion
+from nanorts.nanorts.model import ConflictStrategy, UnitTypeTableVersion
 
 scenario = nanorts.map_name_to_scenario(
     "basesWorkers16x16",
@@ -136,7 +154,7 @@ Each kind reads only its own parameter column. the other columns are ignored but
 - `env.get_avail_actions(state)[agent]` is `bool[C, 78]`: each row's seven factor masks concatenated in column order. A row whose slot holds no unit ready for a new command has only the `NONE` bit set. Masks are per factor, as in MicroRTS-Py: sample the kind, then the parameter of that kind.
 - `env.get_slot_cells(state)[agent]` is `int32[C]`: the cell `y * W + x` where each slot's unit stands, or `-1` for an empty slot. A policy that reads a spatial feature map per unit uses it to find the unit.
 
-A legal-looking action can still fail, for example when two units move into the same cell. A failed action becomes a timed `NONE`, exactly as in Java.
+A legal-looking action can still fail, for example when two units move into the same cell. A failed action becomes a timed `NONE`.
 
 ## Rewards, Dones and Infos
 - `rewards[agent]` is the sparse game result, paid on the step that ends the episode: `+1` for a win, and `-1` for a loss or a draw. A draw is reaching the time limit, or both players being eliminated in the same cycle. Every other step pays `0`.
@@ -145,7 +163,7 @@ A legal-looking action can still fail, for example when two units move into the 
   - `terminated` (a player was eliminated) and `truncated` (the time limit was reached);
   - `winner` (`0`, `1` or `-1`) and `spawn_overflowed`;
   - `final_observation` and `final_valid`: the observation of the state that ended the episode, before the automatic reset.
-- With `reward_components=True`, `infos["reward_components"][agent]` holds MicroRTS-Py's six shaped rewards as `float32[6]`, in the order of `nanorts.adapters.jaxmarl.REWARD_COMPONENTS`: `win_loss`, `resource_gather`, `produce_worker`, `produce_building`, `attack`, `produce_combat_unit`. Weighting them is up to you; `rewards` stays the sparse result. These components follow MicroRTS-Py exactly, so `win_loss` pays `0` at the time limit.
+- With `reward_components=True`, `infos["reward_components"][agent]` holds MicroRTS-Py's six shaped rewards as `float32[6]`, in the order of `nanorts.nanorts.adapters.jaxmarl.REWARD_COMPONENTS`: `win_loss`, `resource_gather`, `produce_worker`, `produce_building`, `attack`, `produce_combat_unit`. Weighting them is up to you; `rewards` stays the sparse result. These components follow MicroRTS-Py's definitions, so `win_loss` pays `0` at the time limit.
 
 Episodes reset automatically inside `step`.
 
@@ -205,7 +223,7 @@ On CUDA, the compiler options do two things:
 Pass them to your outermost `jax.jit` only (see [Gotchas](#-gotchas)).
 
 # Training Against Bots
-`nanorts.bots` has JAX ports of the MicroRTS Java AIs. MicroRTS-Py uses the same names.
+Both editions' `bots` have JAX ports of the same 15 MicroRTS Java AIs. MicroRTS-Py uses the same names. NanoRTS-Classic's bots are proven against the Java AIs on the two release maps: they issue the same commands every cycle, except where the Java AI draws at random, where they match its distribution. NanoRTS carries the same bots and claims no Java fidelity for them.
 
 | Bot | Java AI |
 |:--|:--|
@@ -224,7 +242,7 @@ Pass them to your outermost `jax.jit` only (see [Gotchas](#-gotchas)).
 ## One Learner Against a Bot
 `SeatEnv` is a one-agent JaxMARL environment. The agent `learner` plays one seat and the bot plays the other. `seat` is `"player_0"`, `"player_1"` or `"drawn"`; `"drawn"` picks a seat at random each episode.
 ```python
-from nanorts import bots
+from nanorts.nanorts import bots
 
 env = bots.SeatEnv(bots.coacAI, scenario=scenario, seat="drawn")
 obs, state = env.reset(key)
@@ -232,10 +250,10 @@ mask = env.get_avail_actions(state)["learner"]
 cells = env.get_slot_cells(state)["learner"]
 obs, state, rewards, dones, infos = env.step(key, state, {"learner": actions})
 ```
-`SeatEnv` takes the same keywords as `nanorts.make`.
+`SeatEnv` takes the same keywords as `nanorts.make`. A bot plays only its own edition's scenarios.
 
 ## Mixing Opponents in One Batch
-`GroupMix` steps groups of environments inside one `jit`. Each group is either a `SeatEnv` with its bot or a two-player `NanoRTS` for self-play. Each bot runs only on its own group's lanes.
+`GroupMix` steps groups of environments inside one `jit`. Each group is either a `SeatEnv` with its bot or a two-player environment from `nanorts.make` for self-play. Each bot runs only on its own group's lanes.
 
 The batch is in learner rows: a seat lane is one row, and a self-play lane is two (one per player).
 ```python
@@ -254,7 +272,7 @@ rows, states, rewards, dones, infos = mix.step(key, states, row_actions)
 # Custom Maps and Rendering
 Any MicroRTS map XML loads with the same keywords as the shipped scenarios:
 ```python
-from nanorts import content, rendering
+from nanorts.nanorts import content, rendering
 
 game = content.load_game("path/to/map.xml", max_cycles=3000)
 env = nanorts.make("NanoRTS", scenario=game)
@@ -265,14 +283,15 @@ assets = rendering.prepare_assets(game.bucket, cell_pixels=32)
 obs, state = env.reset(key)
 image = rendering.render(state.core_state, game, assets)  # uint8[32H, 32W, 3]
 ```
-To train on pixels without storing images, step the symbolic surface. Then draw images from the feature maps inside your own `jit` with `nanorts.observations.pixels_from_symbolic(feature_maps, assets)`.
+To train on pixels without storing images, step the symbolic surface. Then draw images from the feature maps inside your own `jit` with `nanorts.nanorts.observations.pixels_from_symbolic(feature_maps, assets)`.
 
 # Play
-To play NanoRTS by hand, run:
+To play an edition by hand, name it:
 ```
-play
+play nanorts
+play nanorts-classic
 ```
-(`uv run play` from a clone.)
+(`uv run play nanorts` from a clone.) The edition is required: a bare `play` prints the usage.
 
 The window shows the board. The terminal shows the clock, both players' resources, and what the engine did with each command. Press F1 for the controls:
 
@@ -292,22 +311,23 @@ The window shows the board. The terminal shows the clock, both players' resource
 | g / m | save a frame / record a GIF |
 | esc / q | quit |
 
-Options include `--map`, `--seed`, `--max-cycles`, `--utt`, `--conflict-strategy`, `--cell-pixels` and `--device cuda`; see `play --help`. The first frame takes a few seconds to compile.
+Options follow the edition and include `--map`, `--seed`, `--max-cycles`, `--utt`, `--conflict-strategy`, `--cell-pixels` and `--device cuda`; see `play nanorts --help`. The first frame takes a few seconds to compile.
 
 
 # MicroRTS-Py GridNet
-`nanorts.adapters.gridnet` reproduces MicroRTS-Py's full-observation GridNet interface: one game with both players stepped together, actions per board cell, 29 one-hot planes, and per-cell masks. MicroRTS-Py plays `VERSION_ORIGINAL`, so build the scenario with that table to play its rules. It is a set of pure functions over a prepared layout:
+Only NanoRTS-Classic has GridNet. `nanorts.nanorts_classic.adapters.gridnet` reproduces MicroRTS-Py's full-observation GridNet interface: one game with both players stepped together, actions per board cell, 29 one-hot planes, and per-cell masks. MicroRTS-Py plays `VERSION_ORIGINAL`, so build the scenario with that table to play its rules. It is a set of pure functions over a prepared layout:
 ```python
-from nanorts.adapters import gridnet
-from nanorts.model import UnitTypeTableVersion
+from nanorts import nanorts_classic
+from nanorts.nanorts_classic.adapters import gridnet
+from nanorts.nanorts_classic.model import UnitTypeTableVersion
 
-game = nanorts.map_name_to_scenario("basesWorkers8x8", utt=UnitTypeTableVersion.ORIGINAL)
+game = nanorts_classic.map_name_to_scenario("basesWorkers8x8", utt=UnitTypeTableVersion.ORIGINAL)
 layout = gridnet.prepare(game)
 env_state, observation = gridnet.reset(jax.random.key(0), game, layout=layout)
 # observation.planes: int32[2, H, W, 29], observation.action_mask: int32[2, H, W, 78]
 result = gridnet.step(env_state, actions, game, layout=layout)  # actions: int32[2, H, W, 7]
 ```
-The bots seat against GridNet through `bots.reset_gridnet_seat`, `bots.step_gridnet_seat` and `bots.GridNetMix`.
+Classic's bots seat against GridNet through `nanorts.nanorts_classic.bots.reset_gridnet_seat`, `step_gridnet_seat` and `GridNetMix`.
 
 
 # Performance
@@ -324,11 +344,11 @@ Measured on one RTX 4090 with JAX 0.11.1, `VERSION_ORIGINAL` and both compiler o
 | `basesWorkers16x16` | symbolic, partial observability | 1.8 M |
 
 ## CUDA Kernels
-On NVIDIA GPUs, NanoRTS replaces parts of the step, and of the bots, with hand-written CUDA kernels. They give the same results as the JAX code and are on by default.
+On NVIDIA GPUs, both editions replace parts of the step, and of the bots, with hand-written CUDA kernels. They give the same results as the JAX code and are on by default.
 
-On the first import on Linux, the kernels are built with the `nvcc` that NanoRTS installs and the system `g++`, into `~/.cache/nanorts/kernels` (set `NANORTS_KERNEL_CACHE` to change it). The build takes a few minutes of CPU time, and it also runs on a machine without an NVIDIA GPU, where the JAX code runs anyway.
+On Linux, the first use of an edition's game code builds the kernels of both editions, with the `nvcc` that the package installs and the system `g++`, into `~/.cache/nanorts/kernels` (set `NANORTS_KERNEL_CACHE` to change it). The build takes about four minutes on 12 cores (about 45 minutes of CPU time), and it also runs on a machine without an NVIDIA GPU, where the JAX code runs anyway.
 
-If the build fails, NanoRTS warns once on a GPU and runs the JAX code. To run the JAX code and skip the build, turn the kernels off before importing NanoRTS:
+If the build fails, the package warns once on a GPU and runs the JAX code. To run the JAX code and skip the build, turn the kernels off before importing `nanorts`:
 ```
 export NANORTS_KERNELS=0
 ```
@@ -346,18 +366,18 @@ Pass `RECOMMENDED_COMPILER_OPTIONS` only to your outermost `jax.jit`. If a `jit`
 By default, `basesWorkers16x16` gives each player 70 unit slots. That number was measured under `VERSION_ORIGINAL` and is not a proven bound. If a game ever needs more, `infos["spawn_overflowed"]` is set for the rest of that episode. Use `map_name_to_scenario(..., capacity_profile=False)` for 107 slots, which cannot overflow, but is significantly slower (1.6x times measured).
 
 ### Unit type table
-The default table is `VERSION_ORIGINAL_FINETUNED`, not the `VERSION_ORIGINAL` of Java's `new UnitTypeTable()` and of MicroRTS-Py. Pass `utt=UnitTypeTableVersion.ORIGINAL` to `map_name_to_scenario`, `load_game` or `nanorts.make` to compare with MicroRTS-Py. Units placed by a map file keep the hit points the file declares, as in Java, so the Heavies of the `melee*Mixed*` maps start with 4 of their 8 hit points.
+The default table is `VERSION_ORIGINAL_FINETUNED`, not the `VERSION_ORIGINAL` of Java's `new UnitTypeTable()` and of MicroRTS-Py. Pass `utt=UnitTypeTableVersion.ORIGINAL` to `map_name_to_scenario`, `load_game` or `nanorts.make` to compare with MicroRTS-Py. Units placed by a map file keep the hit points the file declares, so the Heavies of the `melee*Mixed*` maps start with 4 of their 8 hit points.
 
 ### Feature map dtype
 Feature maps are `uint8` by default, and arithmetic on them wraps at 255. Cast them before computing with them, or pass `feature_dtype=jnp.int32`.
 
 ### Invalid actions
-An illegal action does not raise an error: it becomes a timed `NONE`, as in Java. Values outside a column's range are not checked inside `jit`. While debugging, check them on the host with `nanorts.adapters.jaxmarl.check_actions(actions, layout=env.layout)`.
+An illegal action does not raise an error: it becomes a timed `NONE`. Values outside a column's range are not checked inside `jit`. While debugging, check them on the host with `nanorts.nanorts.adapters.jaxmarl.check_actions(actions, layout=env.layout)`.
 
 ### Memory
 - `infos["final_observation"]` stores a second set of observations every step. Pass `final_observation=False` if you don't need it.
 - Pixel observations are large: with final observations on, 4,096 16x16 games produce about 3 GB of images per step. Prefer the symbolic surface together with `pixels_from_symbolic`.
 
 ### Import time
-`import nanorts` is cheap once the [CUDA kernels](#cuda-kernels) are built; the first import on Linux builds them. The first use of `nanorts.make` imports `jaxmarl`, which takes about a second.
+`import nanorts` is cheap: it imports neither edition. The first use of an edition's game code on Linux builds the [CUDA kernels](#cuda-kernels), and the first use of `nanorts.make` imports `jaxmarl`, which takes about a second.
 

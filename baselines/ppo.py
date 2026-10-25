@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import dataclasses
 import functools
+import importlib
 import json
 import math
 import os
@@ -26,9 +27,7 @@ from jax import Array
 from jax.extend.random import threefry2x32_p
 
 import nanorts
-from nanorts import bots, kernels, rendering
-from nanorts.adapters import jaxmarl
-from nanorts.model import UnitTypeTableVersion
+from nanorts import kernels
 
 
 def _process_start() -> float:
@@ -42,6 +41,11 @@ def _process_start() -> float:
 
 
 PROCESS_START = _process_start()
+
+EDITIONS: Mapping[str, str] = {
+    "NanoRTS": "nanorts.nanorts",
+    "NanoRTS-Classic": "nanorts.nanorts_classic",
+}
 
 SELF_PLAY = "self-play"
 COSTLY_OPPONENTS = ("mayari", "tma")
@@ -69,6 +73,14 @@ DTYPES = {"float32": jnp.float32, "bfloat16": jnp.bfloat16}
 WANDB_MODES = ("online", "offline", "disabled")
 OUTCOMES = ("wins", "draws", "losses")
 LOSSES = ("policy_loss", "value_loss", "entropy", "approx_kl", "clip_fraction")
+GRADIENTS = (
+    "grad_norm",
+    "actor_grad_norm",
+    "critic_grad_norm",
+    "clip_scale",
+    "actor_below_eps",
+)
+CRITIC_LAYERS = ("critic_", "value_head")
 
 _STARTS = np.cumsum((0, *ACTION_WIDTHS[:-1]))
 _HEAD = int(_STARTS[-1])
@@ -113,6 +125,7 @@ class Config:
     run_name: str = ""
     output_dir: str = "runs"
 
+    edition: str = "NanoRTS-Classic"
     map: str = "basesWorkers8x8"
     utt: str = "VERSION_ORIGINAL_FINETUNED"
     groups: tuple[GroupSpec, ...] = tuple(
@@ -130,6 +143,7 @@ class Config:
     max_cycles: int = 5000
     reward_weights: tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     seed: int = 1
+    init_params: str = ""
 
     total_timesteps: int = 1_000_000_000
     num_steps: int = 128
@@ -215,9 +229,28 @@ class Config:
         return max(rows for rows in range(1, limit + 1) if minibatch % rows == 0)
 
 
+class _EditionModules(NamedTuple):
+    jaxmarl: Any
+    bots: Any
+    rendering: Any
+    model: Any
+
+
+@functools.cache
+def _edition_modules(name: str) -> _EditionModules:
+    package = EDITIONS[name]
+    return _EditionModules(
+        jaxmarl=importlib.import_module(f"{package}.adapters.jaxmarl"),
+        bots=importlib.import_module(f"{package}.bots"),
+        rendering=importlib.import_module(f"{package}.rendering"),
+        model=importlib.import_module(f"{package}.model"),
+    )
+
+
 PRESETS: Mapping[str, Mapping[str, Any]] = {
-    "p8-8x8": {},
+    "p8-8x8": {"edition": "NanoRTS-Classic"},
     "microrts-py-bots": {
+        "edition": "NanoRTS-Classic",
         "map": "basesWorkers16x16",
         "groups": [
             {"opponent": "coacAI", "share": 18},
@@ -230,6 +263,7 @@ PRESETS: Mapping[str, Mapping[str, Any]] = {
         "slot_limit": 32,
     },
     "microrts-py-selfplay": {
+        "edition": "NanoRTS-Classic",
         "map": "basesWorkers16x16",
         "groups": [{"opponent": SELF_PLAY, "share": 1}],
         "lanes": 512,
@@ -306,11 +340,19 @@ def _coerce(name: str, default: Any, value: Any) -> Any:
 
 
 def _checked(config: Config) -> Config:
-    if config.map not in nanorts.scenario_names():
-        raise ConfigError(f"map={config.map!r}; one of {nanorts.scenario_names()}")
+    if config.edition not in EDITIONS:
+        raise ConfigError(f"edition={config.edition!r}; one of {list(EDITIONS)}")
+    modules = _edition_modules(config.edition)
+    jaxmarl, bots, model = modules.jaxmarl, modules.bots, modules.model
+    if config.map not in jaxmarl.scenario_names():
+        raise ConfigError(f"map={config.map!r}; one of {jaxmarl.scenario_names()}")
+    if config.init_params and not Path(config.init_params).is_file():
+        raise ConfigError(f"init_params={config.init_params!r} is no file")
     for group in config.groups:
         if group.opponent != SELF_PLAY and group.opponent not in bots.ROSTER:
-            raise ConfigError(f"opponent {group.opponent!r} is not a bot")
+            raise ConfigError(
+                f"opponent {group.opponent!r} is not a bot of {config.edition}"
+            )
         if group.share < 1:
             raise ConfigError(f"group {group.opponent!r} has share {group.share}")
     positive = (
@@ -338,7 +380,7 @@ def _checked(config: Config) -> Config:
         raise ConfigError(f"window={config.window}; an odd side of at most 7")
     for name, allowed in (
         ("dtype", tuple(DTYPES)),
-        ("utt", tuple(member.value for member in UnitTypeTableVersion)),
+        ("utt", tuple(member.value for member in model.UnitTypeTableVersion)),
         ("seat", bots.SEAT_RULES),
         ("wandb_mode", WANDB_MODES),
     ):
@@ -360,7 +402,9 @@ def _checked(config: Config) -> Config:
         raise ConfigError(f"reward_weights weighs {jaxmarl.REWARD_COMPONENTS}")
     for opponent in config.eval_opponents:
         if opponent not in bots.ROSTER:
-            raise ConfigError(f"evaluation opponent {opponent!r} is not a bot")
+            raise ConfigError(
+                f"evaluation opponent {opponent!r} is not a bot of {config.edition}"
+            )
     for opponent in config.required_opponents:
         if opponent not in config.eval_opponents:
             raise ConfigError(f"required {opponent!r} is no evaluation opponent")
@@ -911,6 +955,35 @@ def ppo_loss(new_log_prob: Array, new_value: Array, entropy: Array, old_log_prob
     )
 
 
+class GradientInfo(NamedTuple):
+    grad_norm: Array
+    actor_grad_norm: Array
+    critic_grad_norm: Array
+    clip_scale: Array
+    actor_below_eps: Array
+
+
+def gradient_info(grads: Any, *, max_grad_norm: float, adam_eps: float) -> GradientInfo:
+    layers = grads["params"]
+    critic = {name: leaf for name, leaf in layers.items() if name.startswith(CRITIC_LAYERS)}
+    actor = {name: leaf for name, leaf in layers.items() if name not in critic}
+    norm = optax.global_norm(grads)
+    scale = jnp.where(norm < max_grad_norm, 1.0, max_grad_norm / norm)
+    leaves = jax.tree.leaves(actor)
+    below = sum(
+        ((leaf != 0) & (jnp.abs(leaf) * scale < adam_eps)).sum(dtype=jnp.int32)
+        for leaf in leaves
+    )
+    nonzero = sum((leaf != 0).sum(dtype=jnp.int32) for leaf in leaves)
+    return GradientInfo(
+        grad_norm=norm,
+        actor_grad_norm=optax.global_norm(actor),
+        critic_grad_norm=optax.global_norm(critic),
+        clip_scale=scale,
+        actor_below_eps=below / jnp.maximum(nonzero, 1),
+    )
+
+
 def wilson_lower(wins: int, games: int) -> float:
     share, z2 = wins / games, WILSON_Z**2
     centre = share + z2 / (2 * games)
@@ -923,13 +996,17 @@ def criterion_wins(games: int) -> int:
 
 
 def _scenario(config: Config) -> Any:
-    return nanorts.map_name_to_scenario(
-        config.map, utt=UnitTypeTableVersion(config.utt), max_cycles=config.max_cycles
+    modules = _edition_modules(config.edition)
+    return modules.jaxmarl.map_name_to_scenario(
+        config.map,
+        utt=modules.model.UnitTypeTableVersion(config.utt),
+        max_cycles=config.max_cycles,
     )
 
 
 def _mix(groups: Sequence[tuple[str, str, int]], config: Config, *, final_observation: bool = False, reward_components: bool = False) -> Any:
     scenario = _scenario(config)
+    bots = _edition_modules(config.edition).bots
     flags = {
         "final_observation": final_observation,
         "reward_components": reward_components,
@@ -937,7 +1014,7 @@ def _mix(groups: Sequence[tuple[str, str, int]], config: Config, *, final_observ
     built = []
     for opponent, seat, lanes in groups:
         environment = (
-            nanorts.make("NanoRTS", scenario=scenario, **flags)
+            nanorts.make(config.edition, scenario=scenario, **flags)
             if opponent == SELF_PLAY
             else bots.SeatEnv(
                 bots.ROSTER[opponent], scenario=scenario, seat=seat, **flags
@@ -953,8 +1030,9 @@ def _mix(groups: Sequence[tuple[str, str, int]], config: Config, *, final_observ
 
 
 class _RowLayout:
-    def __init__(self, mix: Any) -> None:
+    def __init__(self, mix: Any, bots: Any) -> None:
         self.mix = mix
+        self.bots = bots
         self.membership = np.zeros((mix.rows, len(mix.groups)), np.int32)
         self.lane_rows = np.zeros(mix.rows, bool)
         for index, (group, rows) in enumerate(
@@ -968,7 +1046,7 @@ class _RowLayout:
     def players(self, states: tuple[Any, ...]) -> Array:
         parts = []
         for group, state in zip(self.mix.groups, states, strict=True):
-            if isinstance(group.environment, bots.SeatEnv):
+            if isinstance(group.environment, self.bots.SeatEnv):
                 parts.append(state.seat.astype(jnp.int32))
             else:
                 parts.append(jnp.repeat(jnp.arange(2, dtype=jnp.int32), group.lanes))
@@ -1143,7 +1221,11 @@ def roster_runs() -> bool:
 
 
 def evaluation_opponents(config: Config, *, roster: bool) -> tuple[str, ...]:
-    return tuple(bots.ROSTER) if roster else config.eval_opponents
+    return (
+        tuple(_edition_modules(config.edition).bots.ROSTER)
+        if roster
+        else config.eval_opponents
+    )
 
 
 def evaluation_cases(config: Config, *, roster: bool) -> tuple[tuple[str, str], ...]:
@@ -1158,7 +1240,7 @@ def video_opponents(config: Config, *, roster: bool) -> tuple[str, ...]:
     return tuple(dict.fromkeys(evaluation_opponents(config, roster=roster)))
 
 
-def _seated_reset(environment: Any, roots: Array, seats: Array) -> tuple[Any, Any]:
+def _seated_reset(bots: Any, environment: Any, roots: Array, seats: Array) -> tuple[Any, Any]:
     return jax.vmap(
         lambda root, seat: bots.reset_seat(
             root,
@@ -1172,12 +1254,12 @@ def _seated_reset(environment: Any, roots: Array, seats: Array) -> tuple[Any, An
 
 
 class _Loop:
-    def __init__(self, mix: Any, members: Sequence[int], video_rows: np.ndarray) -> None:
+    def __init__(self, mix: Any, bots: Any, members: Sequence[int], video_rows: np.ndarray) -> None:
         self.bounds = mix.slices()
         self.members = tuple(members)
         self.whole = len(self.members) == len(self.bounds)
         self.part = bots.GroupMix([mix.groups[index] for index in self.members])
-        self.layout = _RowLayout(self.part)
+        self.layout = _RowLayout(self.part, bots)
         self.rows = np.concatenate(
             [
                 np.arange(self.bounds[index].start, self.bounds[index].stop)
@@ -1217,6 +1299,7 @@ def _ordered(positions: Sequence[np.ndarray], parts: Sequence[Array]) -> Array:
 class Evaluation:
     def __init__(self, config: Config, *, roster: bool, videos: bool) -> None:
         self.config = config
+        modules = _edition_modules(config.edition)
         self.cases = evaluation_cases(config, roster=roster)
         opponents = evaluation_opponents(config, roster=roster)
         seats = config.eval_seats
@@ -1230,10 +1313,12 @@ class Evaluation:
             final_observation=videos,
         )
         self.lane_seats = np.repeat(
-            np.asarray([jaxmarl.AGENTS.index(seat) for seat in seats], np.int32),
+            np.asarray(
+                [modules.jaxmarl.AGENTS.index(seat) for seat in seats], np.int32
+            ),
             config.eval_games,
         )
-        self.layout = _RowLayout(mix)
+        self.layout = _RowLayout(mix, modules.bots)
         self.model = network(config)
         self.videos = videos
         starts: dict[str, int] = {}
@@ -1247,7 +1332,7 @@ class Evaluation:
         ]
         rest = [index for index in range(len(opponents)) if index not in costly]
         self.loops = tuple(
-            _Loop(mix, members, self.video_rows)
+            _Loop(mix, modules.bots, members, self.video_rows)
             for members in [*([index] for index in costly), rest]
             if members
         )
@@ -1259,7 +1344,9 @@ class Evaluation:
         lane_seats = jnp.asarray(self.lane_seats)
         states, observations = zip(
             *(
-                _seated_reset(group.environment, roots[bounds], lane_seats)
+                _seated_reset(
+                    self.layout.bots, group.environment, roots[bounds], lane_seats
+                )
                 for group, bounds in zip(mix.groups, mix.slices(), strict=True)
             ),
             strict=True,
@@ -1405,7 +1492,7 @@ class Training:
             config,
             reward_components=True,
         )
-        self.layout = _RowLayout(self.mix)
+        self.layout = _RowLayout(self.mix, _edition_modules(config.edition).bots)
         self.rows, self.lanes = self.mix.rows, self.mix.lanes
         self.capacity = self.layout.capacity
         self.slots = min(config.slot_limit or self.capacity, self.capacity)
@@ -1467,18 +1554,19 @@ class Training:
         update = count // (config.update_epochs * config.num_minibatches)
         return config.learning_rate * jnp.maximum(1.0 - update / self.num_updates, 0.0)
 
-    def init(self, key: Array) -> Runner:
+    def init(self, key: Array, params: Any = None) -> Runner:
         params_key, environment_key, key = jax.random.split(key, 3)
         observations, states = self.mix.reset(
             jax.random.split(environment_key, self.lanes)
         )
         maps = observations.feature_maps
-        params = self.model.init(
-            params_key,
-            maps[:1],
-            jnp.zeros((1, self.capacity), jnp.int32),
-            jnp.zeros((1, self.capacity, PADDED_WIDTH), jnp.bool_),
-        )
+        if params is None:
+            params = self.model.init(
+                params_key,
+                maps[:1],
+                jnp.zeros((1, self.capacity), jnp.int32),
+                jnp.zeros((1, self.capacity, PADDED_WIDTH), jnp.bool_),
+            )
         return Runner(
             params=params,
             opt_state=self.optimizer.init(params),
@@ -1594,7 +1682,7 @@ class Training:
             )
             return jax.grad(self._loss, has_aux=True)(params, batch)
 
-        def minibatch(carry: Any, indices: Array) -> tuple[Any, LossInfo]:
+        def minibatch(carry: Any, indices: Array) -> tuple[Any, tuple[LossInfo, GradientInfo]]:
             params, opt_state = carry
             normalized = normalized_advantages(flat_advantages[indices])
             if microbatches == 1:
@@ -1616,9 +1704,12 @@ class Training:
                 grads = jax.tree.map(lambda leaf: leaf / microbatches, grads)
                 info = jax.tree.map(lambda leaf: leaf.mean(0), parts)
             updates, opt_state = self.optimizer.update(grads, opt_state, params)
-            return (optax.apply_updates(params, updates), opt_state), info
+            gradients = gradient_info(
+                grads, max_grad_norm=config.max_grad_norm, adam_eps=config.adam_eps
+            )
+            return (optax.apply_updates(params, updates), opt_state), (info, gradients)
 
-        def epoch(carry: Any, _: None) -> tuple[Any, LossInfo]:
+        def epoch(carry: Any, _: None) -> tuple[Any, tuple[LossInfo, GradientInfo]]:
             params, opt_state, key = carry
             key, order_key = jax.random.split(key)
             order = jax.random.permutation(order_key, self.batch_size).reshape(
@@ -1629,7 +1720,7 @@ class Training:
             )
             return (params, opt_state, key), info
 
-        (params, opt_state, key), info = jax.lax.scan(
+        (params, opt_state, key), (info, gradients) = jax.lax.scan(
             epoch,
             (runner.params, runner.opt_state, runner.key),
             None,
@@ -1637,7 +1728,10 @@ class Training:
         )
         target, predicted = returns.reshape(-1), trajectory.value.reshape(-1)
         spread = jnp.var(target)
-        metrics = {name: leaf.mean() for name, leaf in info._asdict().items()}
+        metrics = {
+            name: leaf.mean()
+            for name, leaf in {**info._asdict(), **gradients._asdict()}.items()
+        }
         metrics["non_finite"] = sum(
             (~jnp.isfinite(leaf)).sum(dtype=jnp.int32) for leaf in jax.tree.leaves(info)
         )
@@ -1666,10 +1760,28 @@ class Training:
 
         return play
 
-    def train(self, key: Array) -> Result:
+    def initial_params(self) -> Any:
+        if not self.config.init_params:
+            return None
+        params = load_params(Path(self.config.init_params))[0]
+        expected = jax.eval_shape(self.init, jax.random.key(0)).params
+        if jax.tree.structure(params) != jax.tree.structure(expected) or any(
+            np.shape(leaf) != spec.shape
+            for leaf, spec in zip(
+                jax.tree.leaves(params), jax.tree.leaves(expected), strict=True
+            )
+        ):
+            raise ConfigError(
+                f"init_params={self.config.init_params!r} does not fit this network and map"
+            )
+        return jax.tree.map(
+            lambda leaf, spec: jnp.asarray(leaf, spec.dtype), params, expected
+        )
+
+    def train(self, key: Array, params: Any = None) -> Result:
         run = jax.random.key_data(key)
         key, eval_root, roster_root = jax.random.split(key, 3)
-        runner = self.init(key)
+        runner = self.init(key, params)
         period, last = self.config.eval_period, self.num_updates
 
         def update(runner: Runner, index: Array) -> tuple[Runner, dict[str, Array]]:
@@ -1717,7 +1829,7 @@ class Training:
         return Result(params=runner.params, eval_key=final, metrics=metrics)
 
 
-def make_train(config: Config, host: Host | None = None) -> Callable[[Array], Result]:
+def make_train(config: Config, host: Host | None = None) -> Callable[..., Result]:
     return Training(config, host).train
 
 
@@ -1810,7 +1922,7 @@ def _host_device() -> Any | None:
         return None
 
 
-def _draw(maps: Array, assets: Any) -> Array:
+def _draw(rendering: Any, maps: Array, assets: Any) -> Array:
     maps = maps.astype(jnp.int32)
     group = {name: maps[..., index] for index, name in enumerate(FEATURE_MAPS)}
     return rendering.draw(
@@ -1825,9 +1937,6 @@ def _draw(maps: Array, assets: Any) -> Array:
     )
 
 
-_DRAW_FRAMES = jax.jit(jax.vmap(_draw, in_axes=(0, None)))
-
-
 class _Host:
     def __init__(self, config: Config, directory: Path) -> None:
         self.config = config
@@ -1840,6 +1949,10 @@ class _Host:
         self.printed = 0.0
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.drawing: list[concurrent.futures.Future[None]] = []
+        self.rendering = _edition_modules(config.edition).rendering
+        self.draw_frames = jax.jit(
+            jax.vmap(functools.partial(_draw, self.rendering), in_axes=(0, None))
+        )
         self.assets: Any = None
         self.run: Any = None
         if config.wandb_mode != "disabled":
@@ -1875,6 +1988,8 @@ class _Host:
             f"losses/{name}": float(values[name])
             for name in (*LOSSES, "explained_variance")
         }
+        for name in GRADIENTS:
+            logged[f"gradients/{name}"] = float(values[name])
         logged["charts/learning_rate"] = float(values["learning_rate"])
         for name in (
             "episodes",
@@ -1960,10 +2075,12 @@ class _Host:
         logged = {}
         with jax.default_device(_host_device()):
             if self.assets is None:
-                self.assets = rendering.prepare_assets(_scenario(self.config).bucket)
+                self.assets = self.rendering.prepare_assets(
+                    _scenario(self.config).bucket
+                )
             for opponent, game, length in zip(opponents, frames, lengths, strict=True):
                 chosen = jnp.asarray(game[: int(length) + 1 : self.config.video_stride])
-                images = np.asarray(_DRAW_FRAMES(chosen, self.assets))
+                images = np.asarray(self.draw_frames(chosen, self.assets))
                 name = f"{update:06d}-{'roster-' if roster else ''}{opponent}.gif"
                 path = self.directory / "videos" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -2017,7 +2134,10 @@ def train(config: Config) -> Path:
     for name, values in (("config", plain(config)), ("derived", training.describe())):
         (directory / f"{name}.yaml").write_text(yaml.safe_dump(values, sort_keys=False))
     started = time.monotonic()
-    result = jax.device_get(compiled(training.train)(jax.random.key(config.seed)))
+    initial = training.initial_params()
+    result = jax.device_get(
+        compiled(training.train)(jax.random.key(config.seed), initial)
+    )
     seconds = time.monotonic() - started
     save_params(
         directory / "params.msgpack",

@@ -38,10 +38,16 @@ extend-select = ["I", "UP", "B", "SIM", "RET", "C4"]
 [tool.ruff.lint.flake8-bugbear]
 
 extend-immutable-calls = [
-    "nanorts.model.leaf.leaf",
-    "nanorts.model.leaf.nested",
-    "nanorts.model.leaf.static",
-    "nanorts.model.leaf",
-    "nanorts.model.nested",
-    "nanorts.model.static",
+    "nanorts.nanorts.model.leaf.leaf",
+    "nanorts.nanorts.model.leaf.nested",
+    "nanorts.nanorts.model.leaf.static",
+    "nanorts.nanorts.model.leaf",
+    "nanorts.nanorts.model.nested",
+    "nanorts.nanorts.model.static",
+    "nanorts.nanorts_classic.model.leaf.leaf",
+    "nanorts.nanorts_classic.model.leaf.nested",
+    "nanorts.nanorts_classic.model.leaf.static",
+    "nanorts.nanorts_classic.model.leaf",
+    "nanorts.nanorts_classic.model.nested",
+    "nanorts.nanorts_classic.model.static",
 ]
