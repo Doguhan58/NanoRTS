@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import hashlib
 import importlib.metadata
@@ -8,10 +9,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 import jax
+
+PACKAGE = Path(__file__).resolve().parents[1]
 
 _NVCC_DISTRIBUTION = "nvidia-cuda-nvcc"
 _NVCC = "nvidia/cu13/bin/nvcc"
@@ -29,7 +34,7 @@ _FLAGS = (
     "--no-device-link",
 )
 
-_FORMAT = "nanorts-kernels/2"
+_FORMAT = "nanorts-kernels/3"
 
 _LIBRARY = "libnanorts_kernels.so"
 _RECORD = "build.json"
@@ -50,7 +55,7 @@ class Toolchain:
     host: Path
     versions: tuple[str, ...]
     architectures: tuple[str, ...]
-    ptx: str
+    ptx: str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -58,7 +63,7 @@ class Build:
     library: Path
     digest: str
     architectures: tuple[str, ...]
-    ptx: str
+    ptx: str | None
 
 
 def _sources(package: Path) -> tuple[Path, ...]:
@@ -86,6 +91,44 @@ def toolchain() -> Toolchain:
     )
 
 
+def for_devices(compilers: Toolchain, capabilities: Iterable[str]) -> Toolchain:
+    chosen = {
+        capability: max(
+            (name for name in compilers.architectures if serves(capability, (name,), None)),
+            key=_version,
+            default=None,
+        )
+        for capability in capabilities
+    }
+    unserved = sorted(capability for capability, name in chosen.items() if name is None)
+    if unserved:
+        raise KernelBuildError(
+            f"nvcc targets no architecture that runs compute capability {unserved}; "
+            f"it lists {list(compilers.architectures)}"
+        )
+    return dataclasses.replace(
+        compilers,
+        architectures=tuple(sorted({*chosen.values()}, key=_version)),
+        ptx=None,
+    )
+
+
+def serves(capability: str, architectures: Iterable[str], ptx: str | None) -> bool:
+    try:
+        major, minor = (int(part) for part in capability.split("."))
+    except ValueError:
+        return False
+    sass = any(
+        image_major == major and image_minor <= minor
+        for image_major, image_minor in map(_version, architectures)
+    )
+    return sass or (ptx is not None and _version(ptx) <= (major, minor))
+
+
+def _version(architecture: str) -> tuple[int, int]:
+    return divmod(int(architecture.rpartition("_")[2]), 10)
+
+
 def _digest(package: Path, compilers: Toolchain) -> str:
     hashed = hashlib.sha256()
     for part in (
@@ -110,12 +153,17 @@ def cache() -> Path:
     return Path(root) / "nanorts" / "kernels"
 
 
+def cached(package: Path, compilers: Toolchain, directory: Path) -> Build | None:
+    name = _digest(package, compilers)
+    return _held(directory / name, name)
+
+
 def build(package: Path, compilers: Toolchain, directory: Path) -> Build:
     name = _digest(package, compilers)
     final = directory / name
-    recorded = _recorded(final)
-    if recorded is not None and recorded.digest == name:
-        return recorded
+    held = _held(final, name)
+    if held is not None:
+        return held
     directory.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".build-", dir=directory))
     try:
@@ -140,6 +188,8 @@ def _images(compilers: Toolchain) -> tuple[str, ...]:
         for name in compilers.architectures
         for flag in ("-gencode", f"arch=compute_{name.removeprefix('sm_')},code={name}")
     )
+    if compilers.ptx is None:
+        return tuple(sass)
     return (*sass, "-gencode", f"arch={compilers.ptx},code={compilers.ptx}")
 
 
@@ -192,18 +242,18 @@ def _write_record(work: Path, final: Path, name: str, command: list[str], compil
 
 
 def _place(work: Path, final: Path, name: str) -> None:
-    if final.exists() and not _holds(final, name):
+    if final.exists() and _held(final, name) is None:
         shutil.rmtree(final, ignore_errors=True)
     try:
         work.rename(final)
     except OSError as error:
-        if not _holds(final, name):
+        if _held(final, name) is None:
             raise KernelBuildError(f"cannot place the build: {error}") from error
 
 
-def _holds(directory: Path, name: str) -> bool:
+def _held(directory: Path, name: str) -> Build | None:
     recorded = _recorded(directory)
-    return recorded is not None and recorded.digest == name
+    return recorded if recorded is not None and recorded.digest == name else None
 
 
 def _recorded(directory: Path) -> Build | None:
@@ -219,8 +269,7 @@ def _recorded(directory: Path) -> Build | None:
     )
     if not (
         isinstance(digest, str)
-        and isinstance(ptx, str)
-        and re.fullmatch(r"compute_\d+", ptx)
+        and (ptx is None or (isinstance(ptx, str) and re.fullmatch(r"compute_\d+", ptx)))
         and isinstance(architectures, list)
         and all(
             isinstance(name, str) and re.fullmatch(r"sm_\d+", name)
@@ -266,3 +315,28 @@ def _printed(program: Path, option: str) -> list[str]:
     if completed.returncode != 0:
         raise KernelBuildError(f"{program} {option} exited {completed.returncode}")
     return [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+
+
+def main() -> int:
+    argparse.ArgumentParser(
+        description="Build the CUDA kernel library for every GPU architecture nvcc "
+        "targets (SASS for each, plus PTX for the newest), into the kernel cache. "
+        "While that build is cached, every process with the same sources and "
+        "toolchain loads it instead of building one for its own GPUs.",
+    ).parse_args()
+    try:
+        compilers = toolchain()
+        directory = cache()
+        built = cached(PACKAGE, compilers, directory)
+        if built is None:
+            print(
+                f"building SASS for {', '.join(compilers.architectures)} and PTX for "
+                f"{compilers.ptx} into {directory}",
+                flush=True,
+            )
+            built = build(PACKAGE, compilers, directory)
+    except (KernelBuildError, OSError) as error:
+        print(f"the kernel library was not built: {error}", file=sys.stderr)
+        return 1
+    print(built.library)
+    return 0

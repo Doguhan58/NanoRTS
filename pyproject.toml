@@ -20,6 +20,7 @@ dependencies = [
 [project.scripts]
 play = "nanorts.play:main"
 train = "baselines.ppo:train_main"
+build_kernels = "nanorts.kernels.build:main"
 
 [build-system]
 requires = ["hatchling"]

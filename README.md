@@ -346,7 +346,13 @@ Measured on one RTX 4090 with JAX 0.11.1, `VERSION_ORIGINAL` and both compiler o
 ## CUDA Kernels
 On NVIDIA GPUs, both editions replace parts of the step, and of the bots, with hand-written CUDA kernels. They give the same results as the JAX code and are on by default.
 
-On Linux, the first use of an edition's game code builds the kernels of both editions, with the `nvcc` that the package installs and the system `g++`, into `~/.cache/nanorts/kernels` (set `NANORTS_KERNEL_CACHE` to change it). The build takes about four minutes on 12 cores (about 45 minutes of CPU time), and it also runs on a machine without an NVIDIA GPU, where the JAX code runs anyway.
+On Linux with an NVIDIA GPU, the first use of an edition's game code builds the kernels of both editions for the GPUs JAX sees, with the `nvcc` that the package installs and the system `g++`, into `~/.cache/nanorts/kernels` (set `NANORTS_KERNEL_CACHE` to change it). For one RTX 4090 the build takes under a minute on 12 cores (about 4 minutes of CPU time). On a machine without an NVIDIA GPU nothing is built and the JAX code runs.
+
+To build once for every GPU architecture `nvcc` supports (Turing and newer), for example to share one cache between machines with different GPUs, run:
+```
+uv run build_kernels
+```
+It takes about four minutes on 12 cores (about 45 minutes of CPU time), and works without a GPU. While that build is in the cache, every process on an NVIDIA GPU loads it instead of building its own.
 
 If the build fails, the package warns once on a GPU and runs the JAX code. To run the JAX code and skip the build, turn the kernels off before importing `nanorts`:
 ```
@@ -379,5 +385,5 @@ An illegal action does not raise an error: it becomes a timed `NONE`. Values out
 - Pixel observations are large: with final observations on, 4,096 16x16 games produce about 3 GB of images per step. Prefer the symbolic surface together with `pixels_from_symbolic`.
 
 ### Import time
-`import nanorts` is cheap: it imports neither edition. The first use of an edition's game code on Linux builds the [CUDA kernels](#cuda-kernels), and the first use of `nanorts.make` imports `jaxmarl`, which takes about a second.
+`import nanorts` is cheap: it imports neither edition. The first use of an edition's game code on Linux with an NVIDIA GPU builds the [CUDA kernels](#cuda-kernels), and the first use of `nanorts.make` imports `jaxmarl`, which takes about a second.
 

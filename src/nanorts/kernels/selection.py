@@ -8,7 +8,7 @@ from typing import Any
 import jax
 from jax import lax
 
-from nanorts.kernels import library
+from nanorts.kernels import build, library
 
 
 def dispatch[T](*operands: Any, kernel: Callable[..., T], program: Callable[..., T]) -> T:
@@ -60,47 +60,28 @@ def selected() -> bool:
 
 
 def devices_within(capabilities: frozenset[str]) -> bool:
-    return _capabilities() <= capabilities
+    return library.capabilities() <= capabilities
 
 
 @functools.cache
 def shared_opt_in_bytes() -> int:
-    if library.LIBRARY is None:
+    loaded, _ = library.loaded()
+    if loaded is None:
         return 0
-    try:
-        devices = jax.local_devices(backend="cuda")
-    except RuntimeError:
-        return 0
-    return library.shared_opt_in([device.local_hardware_id for device in devices])
-
-
-@functools.cache
-def _capabilities() -> frozenset[str]:
-    try:
-        devices = jax.devices("cuda")
-    except RuntimeError:
-        return frozenset()
-    return frozenset(
-        str(getattr(device, "compute_capability", "unknown")) for device in devices
+    return library.shared_opt_in(
+        [device.local_hardware_id for device in jax.local_devices(backend="cuda")]
     )
 
 
 @functools.cache
 def _refusal() -> str:
-    loaded = library.LIBRARY
+    loaded, reason = library.loaded()
     if loaded is None:
-        return library.REASON
-    try:
-        devices = jax.devices("cuda")
-    except RuntimeError:
-        return ""
-    capabilities = {
-        str(getattr(device, "compute_capability", "unknown")) for device in devices
-    }
+        return reason
     unserved = sorted(
         capability
-        for capability in capabilities
-        if not _served(capability, loaded.architectures, loaded.ptx)
+        for capability in library.capabilities()
+        if not build.serves(capability, loaded.architectures, loaded.ptx)
     )
     if unserved:
         return (
@@ -108,30 +89,14 @@ def _refusal() -> str:
             f"it carries SASS for {list(loaded.architectures)} and PTX for "
             f"{loaded.ptx}"
         )
-    return library.self_check([device.local_hardware_id for device in devices])
-
-
-def _served(capability: str, architectures: tuple[str, ...], ptx: str) -> bool:
-    try:
-        major, minor = (int(part) for part in capability.split("."))
-    except ValueError:
-        return False
-    sass = any(
-        image_major == major and image_minor <= minor
-        for image_major, image_minor in map(_version, architectures)
+    return library.self_check(
+        [device.local_hardware_id for device in jax.devices("cuda")]
     )
-    return sass or _version(ptx) <= (major, minor)
-
-
-def _version(architecture: str) -> tuple[int, int]:
-    return divmod(int(architecture.rpartition("_")[2]), 10)
 
 
 @functools.cache
 def _warn_once(reason: str) -> None:
-    try:
-        jax.devices("cuda")
-    except RuntimeError:
+    if not library.capabilities():
         return
     warnings.warn(
         f"nanoRTS runs its JAX programs: {reason}; set {library.SWITCH}=0 to "

@@ -13,14 +13,15 @@ from nanorts.kernels import library
 
 
 def call(target: str, operands: Sequence[Array], results: Sequence[jax.ShapeDtypeStruct], *, aliases: Mapping[int, int] | None = None, attributes: Mapping[str, int | str] | None = None) -> list[Array]:
-    if library.LIBRARY is None:
-        raise RuntimeError(f"no kernel library is loaded: {library.REASON}")
+    loaded, reason = library.loaded()
+    if loaded is None:
+        raise RuntimeError(f"no kernel library is loaded: {reason}")
     spec = _Spec(
         target=target,
         results=tuple(jax.ShapeDtypeStruct(r.shape, r.dtype) for r in results),
         aliases=tuple(sorted((aliases or {}).items())),
         attributes=tuple(
-            sorted({**(attributes or {}), "build_id": library.LIBRARY.digest}.items())
+            sorted({**(attributes or {}), "build_id": loaded.digest}.items())
         ),
     )
     return list(_lane(spec)(*operands))
