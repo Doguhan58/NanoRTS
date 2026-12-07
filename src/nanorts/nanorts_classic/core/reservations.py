@@ -66,11 +66,9 @@ class _SettledDurations(NamedTuple):
     request: Array
 
 
-def resolve(key: Array, state: State, game: GameConfig, pending_ranking: Array, request: RequestedAction, existing: Reservation, existing_duration: Array) -> tuple[State, Array, Array]:
-    _require_packable_conflict_counts(game.bucket.entity_capacity)
-    conflicts = (state.pending_kind != KIND_ABSENT) & _reservations_conflict(
-        existing, request.reservation, state.player_resources
-    )
+def resolve(key: Array, state: State, game: GameConfig, pending_ranking: Array, inverse_ranking: Array, request: RequestedAction, existing: Reservation, existing_duration: Array) -> tuple[State, Array, Array]:
+    require_packable_conflict_counts(game.bucket.entity_capacity)
+    conflicts = conflicting_holders(state, existing, request.reservation)
     cross_cycle = state.pending_issued_at != state.time
     entries = _in_pending_order(
         conflicts, cross_cycle, existing_duration, pending_ranking
@@ -90,6 +88,7 @@ def resolve(key: Array, state: State, game: GameConfig, pending_ranking: Array, 
     )
     cancelled, cancelled_duration = _back_in_slot_order(
         pending_ranking,
+        inverse_ranking,
         durations.pending,
         entries.is_same_cycle_conflict,
         cancels_pending,
@@ -111,7 +110,13 @@ def resolve(key: Array, state: State, game: GameConfig, pending_ranking: Array, 
     )
 
 
-def _require_packable_conflict_counts(entity_capacity: int) -> None:
+def conflicting_holders(state: State, existing: Reservation, requested: Reservation) -> Array:
+    return (state.pending_kind != KIND_ABSENT) & _reservations_conflict(
+        existing, requested, state.player_resources
+    )
+
+
+def require_packable_conflict_counts(entity_capacity: int) -> None:
     if entity_capacity >= _CROSS_CYCLE_COUNT_STRIDE:
         raise ValueError(
             f"entity capacity {entity_capacity} exceeds the "
@@ -153,10 +158,14 @@ def _in_pending_order(conflicts: Array, cross_cycle: Array, existing_duration: A
 
 def _running_conflict_counts(entries: _PendingEntries) -> _ConflictCounts:
     stride = _CROSS_CYCLE_COUNT_STRIDE
-    counts = _inclusive_prefix(
+
+    def radix_sums(values: Array) -> Array:
+        return _inclusive_prefix(values, 0, jnp.add)
+
+    counts = lax.platform_dependent(
         entries.same_cycle_conflict + entries.cross_cycle_conflict * stride,
-        0,
-        jnp.add,
+        cpu=lax.cumsum,
+        default=radix_sums,
     )
     return _ConflictCounts(
         same_cycle_before=counts % stride - entries.same_cycle_conflict,
@@ -167,10 +176,13 @@ def _running_conflict_counts(entries: _PendingEntries) -> _ConflictCounts:
 
 
 def _settle_durations(entries: _PendingEntries, counts: _ConflictCounts, cancels_request_at: Array, requested_duration: Array) -> _SettledDurations:
-    caps = _inclusive_prefix(
+    def radix_minima(values: Array) -> Array:
+        return _inclusive_prefix(values, _NO_CAP, jnp.minimum)
+
+    caps = lax.platform_dependent(
         jnp.where(cancels_request_at, entries.duration, _NO_CAP),
-        _NO_CAP,
-        jnp.minimum,
+        cpu=lax.cummin,
+        default=radix_minima,
     )
     request_duration_after = jnp.minimum(requested_duration, caps)
     request_duration_before = jnp.where(
@@ -192,14 +204,20 @@ def _settle_durations(entries: _PendingEntries, counts: _ConflictCounts, cancels
     )
 
 
-def _back_in_slot_order(pending_ranking: Array, settled_duration: Array, is_same_cycle_conflict: Array, cancels_pending: Array, entity_capacity: int) -> tuple[Array, Array]:
-    packed = (
-        jnp.zeros(entity_capacity, jnp.int32)
-        .at[pending_ranking]
-        .set(
-            settled_duration * 2
-            + (is_same_cycle_conflict & cancels_pending).astype(jnp.int32)
-        )
+def _back_in_slot_order(pending_ranking: Array, inverse_ranking: Array, settled_duration: Array, is_same_cycle_conflict: Array, cancels_pending: Array, entity_capacity: int) -> tuple[Array, Array]:
+    def scattered_by_ranking(ranked: Array, pending_ranking: Array, inverse_ranking: Array) -> Array:
+        return jnp.zeros(entity_capacity, jnp.int32).at[pending_ranking].set(ranked)
+
+    def gathered_by_inverse(ranked: Array, pending_ranking: Array, inverse_ranking: Array) -> Array:
+        return ranked[inverse_ranking]
+
+    packed = lax.platform_dependent(
+        settled_duration * 2
+        + (is_same_cycle_conflict & cancels_pending).astype(jnp.int32),
+        pending_ranking,
+        inverse_ranking,
+        cpu=gathered_by_inverse,
+        default=scattered_by_ranking,
     )
     return (packed & 1) != 0, packed >> 1
 

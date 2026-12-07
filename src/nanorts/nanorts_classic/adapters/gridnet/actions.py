@@ -16,6 +16,7 @@ from nanorts.nanorts_classic.adapters.gridnet.layout import (
     GridNetLayout,
 )
 from nanorts.nanorts_classic.adapters.gridnet.source_filter import DecodedRows
+from nanorts.nanorts_classic.core import unit_tables
 from nanorts.nanorts_classic.model import (
     ABSENT,
     KIND_ABSENT,
@@ -196,7 +197,6 @@ def _warp_words(bucket: BucketSpec) -> int:
 
 def _decode_in_kernel(actions: Array, state: State, game: GameConfig) -> Commands:
     bucket = game.bucket
-    legality = core.legal_commands(state, game, stored="words")
     unit_cost = game.unit_cost.astype(jnp.int32)
     fields = kernels.call(
         _DECODE_TARGET,
@@ -208,9 +208,11 @@ def _decode_in_kernel(actions: Array, state: State, game: GameConfig) -> Command
             state.pending_direction,
             state.pending_produced_type,
             state.player_resources,
-            legality.move_direction[0],
-            legality.produce_direction[0],
-            legality.produce_type[0],
+            state.unit_type,
+            state.owner,
+            state.entity_at,
+            game.terrain,
+            jnp.asarray(unit_tables.unit_table(game)),
             unit_cost,
         ],
         [

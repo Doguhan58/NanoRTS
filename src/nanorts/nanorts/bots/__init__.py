@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
+from nanorts.nanorts.bots.barricade_defense import barricadeDefense
 from nanorts.nanorts.bots.bot import Bot
 from nanorts.nanorts.bots.coac import coacAI
 from nanorts.nanorts.bots.heavy_defense import heavyDefense
@@ -16,6 +17,7 @@ from nanorts.nanorts.bots.passive import passiveAI
 from nanorts.nanorts.bots.random_biased import randomAI, randomBiasedAI
 from nanorts.nanorts.bots.ranged_defense import rangedDefense
 from nanorts.nanorts.bots.ranged_rush import rangedRush
+from nanorts.nanorts.bots.siege_push import siegePush
 from nanorts.nanorts.bots.tma_bot import tma
 from nanorts.nanorts.bots.worker_defense import workerDefense
 from nanorts.nanorts.bots.worker_rush import workerRushAI
@@ -30,6 +32,7 @@ __all__ = [
     "SeatEnv",
     "SeatState",
     "SeatStep",
+    "barricadeDefense",
     "coacAI",
     "heavyDefense",
     "heavyRush",
@@ -47,6 +50,7 @@ __all__ = [
     "reset_seat",
     "seat_commands",
     "seat_slot_cells",
+    "siegePush",
     "step_seat",
     "tma",
     "workerDefense",

@@ -10,7 +10,6 @@ namespace ffi = xla::ffi;
 
 constexpr int kThreads = 32;
 constexpr int64_t kSharedLimit = 48 * 1024;
-constexpr int64_t kChainBytesPerCell = nanorts::classic::astar::kScratchBytesPerCell + 1;
 constexpr int64_t kStart = 0;
 constexpr int64_t kGoal = 1;
 constexpr int64_t kRadius = 2;
@@ -19,8 +18,8 @@ constexpr int64_t kOptions = 4;
 constexpr int64_t kSearchColumns = 5;
 constexpr int kDirections = 4;
 constexpr int32_t kKindAbsent = -1;
-constexpr uint8_t kOpen = 1;
-constexpr uint8_t kTaken = 2;
+constexpr uint8_t kOpen = nanorts::classic::astar::kFree;
+constexpr uint8_t kTaken = 16;
 
 constexpr int64_t kRank = 0;
 constexpr int64_t kSelector = 1;
@@ -96,11 +95,11 @@ __device__ Desire moved(int32_t start, int32_t direction, int width) {
 }
 
 __global__ void __launch_bounds__(kThreads) chain_kernel(Rows<bool> free, Rows<bool> claimed, Rows<int32_t> rows, Rows<int32_t> queue, Rows<int32_t> count, Rows<bool> moves_allowed, Rows<int32_t> reserved, Rows<int32_t> balance, Rows<int32_t> draws, Pass pass, int width, int height, int32_t* out) {
-    extern __shared__ uint64_t shared[];
+    extern __shared__ __align__(16) uint64_t shared[];
     const int64_t lane = blockIdx.x;
     const int cells = width * height;
-    nanorts::classic::astar::Scratch scratch = nanorts::classic::astar::Scratch::carve(shared, cells);
-    uint8_t* flags = scratch.seen + cells;
+    nanorts::classic::astar::CompactScratch scratch = nanorts::classic::astar::CompactScratch::carve(shared, cells);
+    uint8_t* flags = scratch.state;
     const bool* field = free.data + lane * free.stride;
     const bool* pending = claimed.data + lane * claimed.stride;
 
@@ -129,11 +128,7 @@ __global__ void __launch_bounds__(kThreads) chain_kernel(Rows<bool> free, Rows<b
 
     for (int64_t row = 0; row < searched; ++row) {
         __syncthreads();
-
-        for (int cell = threadIdx.x; cell < cells; cell += blockDim.x) {
-            scratch.clear(cell, (flags[cell] & kOpen) != 0);
-        }
-
+        scratch.clear_seen(cells);
         __syncthreads();
 
         if (threadIdx.x != 0) {
@@ -148,7 +143,7 @@ __global__ void __launch_bounds__(kThreads) chain_kernel(Rows<bool> free, Rows<b
 
         const int32_t* entry = entries + slot * pass.columns;
         const int32_t start = entry[kStart];
-        const nanorts::classic::astar::Path path = nanorts::classic::astar::search(scratch, start, entry[kGoal], entry[kRadius], width, height);
+        const nanorts::classic::astar::Path path = nanorts::classic::astar::compact_search(scratch, start, entry[kGoal], entry[kRadius], width, height);
         const bool stepped = path.step != nanorts::classic::astar::kAbsent;
         int32_t selector = kFellBack;
         int32_t direction = nanorts::classic::astar::kAbsent;
@@ -235,12 +230,13 @@ ffi::Error Chain(cudaStream_t stream, ffi::AnyBuffer free, ffi::AnyBuffer claime
     const auto decided = out->dimensions();
     const auto entries = rows.dimensions();
     const int64_t cells = width * height;
-    const int64_t shared = cells * kChainBytesPerCell;
+    const int64_t shared = nanorts::classic::astar::compact_bytes(cells);
 
-    if (width <= 0 || height <= 0 || shared > kSharedLimit || decided.size() != 3 || decided[1] < 1 || decided[2] != kDecisionFields || entries.size() != 3 || entries[1] != decided[1] - 1) {
+    if (width <= 0 || height <= 0 || width > nanorts::classic::astar::kMaxSide || height > nanorts::classic::astar::kMaxSide || shared > kSharedLimit || decided.size() != 3 || decided[1] < 1 || decided[2] != kDecisionFields || entries.size() != 3 || entries[1] != decided[1] - 1) {
         return ffi::Error::InvalidArgument(
             "the result is one four-field decision per slot and one totals row per lane, "
-            "over a field whose chain fits one block's shared memory");
+            "over a field at most 255 cells wide and high whose chain fits one block's "
+            "shared memory");
     }
 
     const int64_t lanes = decided[0];

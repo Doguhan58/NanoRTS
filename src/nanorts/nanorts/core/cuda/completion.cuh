@@ -39,8 +39,8 @@ __device__ void remove_unit(const Member<Slot, Cell>& member, const Removal& rem
     }
 }
 
-template <typename Slot, typename Cell>
-__device__ void take_turn(const LaneState<Slot, Cell>& state, const Extents& size, const Content& content, int32_t slot, const RetainedActor& retained, Row& row) {
+template <typename Slot, typename Cell, typename Rules>
+__device__ void take_turn(const LaneState<Slot, Cell>& state, const Extents& size, const Content& content, int32_t slot, const RetainedActor& retained, Row& row, const Rules& rules) {
     const bool leader = threadIdx.x % 32 == 0;
     const Member<Slot, Cell> member{
         state, size, content, slot, retained, clip(retained.unit_type, 0, size.types - 1), clip(retained.owner, 0, kPlayers - 1), state.active(slot) && state.birth[slot] == retained.birth, reserved_position(retained.cell, retained.direction, size.width), directed_neighbour(state.board(size), retained.cell, retained.direction), leader,
@@ -63,7 +63,7 @@ __device__ void take_turn(const LaneState<Slot, Cell>& state, const Extents& siz
             removal = produce_complete(member, row);
             break;
         case kKindAttack:
-            removal = attack_complete(member, row);
+            removal = attack_complete(member, row, rules);
             break;
         default:
             break;

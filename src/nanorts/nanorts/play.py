@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import sys
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import imageio.v3 as iio
 import jax
@@ -13,7 +15,7 @@ import numpy as np
 import pygame
 from jax import Array
 
-from nanorts.nanorts import content, core, model, rendering
+from nanorts.nanorts import animation, content, core, model, rendering
 
 DEFAULT_MAP = content.shipped_map("basesWorkers8x8")
 
@@ -29,15 +31,6 @@ KIND_NAMES: dict[int, str] = {
 
 DIRECTION_NAMES: tuple[str, ...] = ("up", "right", "down", "left")
 
-PRODUCIBLE: tuple[int, ...] = (
-    model.TYPE_WORKER,
-    model.TYPE_LIGHT,
-    model.TYPE_HEAVY,
-    model.TYPE_RANGED,
-    model.TYPE_BARRACKS,
-    model.TYPE_BASE,
-)
-
 GOOD = (122, 214, 148)
 SELECTION = (255, 236, 120)
 QUEUED = (140, 200, 255)
@@ -52,6 +45,9 @@ STYLES: dict[str, str] = {
 }
 RESET = "\033[0m"
 COLOUR = sys.stdout.isatty()
+
+GIF_TICK_MS = 10
+GIF_SHORTEST_FRAME_MS = 20
 
 Stepper = Callable[
     [Array, model.State, model.Commands, model.GameConfig], model.StepResult
@@ -100,9 +96,10 @@ class Readback:
     time: int
     next_birth: int
     resources: tuple[int, ...]
+    type_names: tuple[str, ...]
 
 
-def readback(state: model.State, available: Array) -> Readback:
+def readback(state: model.State, available: Array, type_names: tuple[str, ...]) -> Readback:
     return Readback(
         active=np.asarray(state.active),
         birth=np.asarray(state.birth),
@@ -122,7 +119,8 @@ def readback(state: model.State, available: Array) -> Readback:
         available=np.asarray(available),
         time=int(state.time),
         next_birth=int(state.next_birth),
-        resources=tuple(int(value) for value in state.player_resources))
+        resources=tuple(int(value) for value in state.player_resources),
+        type_names=type_names)
 
 
 def placement_of(slot: int, bucket: model.BucketSpec) -> tuple[int, int] | None:
@@ -137,6 +135,24 @@ def placement_of(slot: int, bucket: model.BucketSpec) -> tuple[int, int] | None:
 
 def cell_xy(cell: int, width: int) -> tuple[int, int]:
     return cell % width, cell // width
+
+
+def table_names(game: model.GameConfig) -> tuple[str, ...]:
+    return tuple(unit.name for unit in game.unit_types)
+
+
+def producible(game: model.GameConfig, producer: int | None) -> tuple[int, ...]:
+    produces = model.host_arrays(game.unit_types)["unit_produces"]
+    row = produces.any(axis=0) if producer is None or not produces[producer].any() else produces[producer]
+    return tuple(int(produced) for produced in np.flatnonzero(row))
+
+
+def aims_of(game: model.GameConfig, unit_type: int) -> dict[int, tuple[int, int]]:
+    return {
+        direction: (dx, dy)
+        for dx, dy in game.unit_types[unit_type].attack_pattern
+        for direction, offset in enumerate(model.DIRECTION_OFFSETS)
+        if (int(np.sign(dx)), int(np.sign(dy))) == offset}
 
 
 def commands_of(requests: Mapping[int, Request], bucket: model.BucketSpec) -> model.Commands:
@@ -197,7 +213,7 @@ def pending_payload(view: Readback, slot: int) -> str:
     if kind == model.KIND_PRODUCE:
         produced = int(view.pending_produced_type[slot])
         direction = DIRECTION_NAMES[int(view.pending_direction[slot])]
-        return f"{model.TYPE_NAMES[produced]} {direction}"
+        return f"{view.type_names[produced]} {direction}"
 
     if kind == model.KIND_ATTACK:
         x, y = cell_xy(int(view.pending_target_cell[slot]), view.entity_at.shape[1])
@@ -210,16 +226,16 @@ def pending_payload(view: Readback, slot: int) -> str:
     return ""
 
 
-def request_payload(request: Request, width: int) -> str:
+def request_payload(request: Request, view: Readback) -> str:
     if request.kind in (model.KIND_MOVE, model.KIND_HARVEST, model.KIND_RETURN):
         return DIRECTION_NAMES[request.direction]
 
     if request.kind == model.KIND_PRODUCE:
-        produced = model.TYPE_NAMES[request.produced_type]
+        produced = view.type_names[request.produced_type]
         return f"{produced} {DIRECTION_NAMES[request.direction]}"
 
     if request.kind == model.KIND_ATTACK:
-        x, y = cell_xy(request.target_cell, width)
+        x, y = cell_xy(request.target_cell, view.entity_at.shape[1])
         return f"({x},{y})"
 
     if request.kind == model.KIND_NONE:
@@ -228,16 +244,15 @@ def request_payload(request: Request, width: int) -> str:
     return ""
 
 
-def asked_for(request: Request, width: int) -> str:
-    return f"{KIND_NAMES[request.kind]} {request_payload(request, width)}".strip()
+def asked_for(request: Request, view: Readback) -> str:
+    return f"{KIND_NAMES[request.kind]} {request_payload(request, view)}".strip()
 
 
 def _issue_line(was: Readback, now: Readback, request: Request | None, slot: int, label: str) -> tuple[str, str] | None:
-    width = was.entity_at.shape[1]
     pending = int(now.pending_kind[slot])
 
     if request is not None and pending == model.KIND_ABSENT:
-        asked = asked_for(request, width)
+        asked = asked_for(request, was)
         return f"{label} {asked}  admitted, completed the same cycle", "good"
 
     if int(now.pending_issued_at[slot]) != was.time or pending == model.KIND_ABSENT:
@@ -247,7 +262,7 @@ def _issue_line(was: Readback, now: Readback, request: Request | None, slot: int
     completes = int(now.pending_completes_at[slot])
 
     if request is not None and pending == request.kind:
-        asked = asked_for(request, width)
+        asked = asked_for(request, was)
         return (
             f"{label} {asked}  admitted, eta {duration}, completes at {completes}",
             "bold")
@@ -260,7 +275,7 @@ def _issue_line(was: Readback, now: Readback, request: Request | None, slot: int
         return f"{label} -> NONE(-1)  cross-cycle Reservation conflict", "bad"
 
     if request is not None:
-        asked = asked_for(request, width)
+        asked = asked_for(request, was)
         return f"{label} {asked}  refused or cancelled -> NONE({duration})", "bad"
 
     return f"{label} -> NONE({duration})  cancelled by a conflict", "bad"
@@ -337,7 +352,7 @@ def _resource_outcome(was: Readback, now: Readback, slot: int, kind: int) -> str
 
 def _spawn_outcome(was: Readback, now: Readback, slot: int) -> str:
     width = now.entity_at.shape[1]
-    produced = model.TYPE_NAMES[int(was.pending_produced_type[slot])]
+    produced = was.type_names[int(was.pending_produced_type[slot])]
     direction = DIRECTION_NAMES[int(was.pending_direction[slot])]
     x, y = cell_xy(int(was.cell[slot]), width)
     dx, dy = model.DIRECTION_OFFSETS[int(was.pending_direction[slot])]
@@ -382,10 +397,73 @@ def transitions(was: Readback, now: Readback, requests: Mapping[int, Request], b
     return lines
 
 
+def wall_ms() -> float:
+    return time.monotonic() * 1000
+
+
+def host_snapshot(state: model.State) -> animation.Snapshot:
+    return animation.Snapshot(*(np.asarray(leaf) for leaf in animation.snapshot(state)))
+
+
+@dataclasses.dataclass
+class Picture:
+    assets: animation.AnimationAssets
+    zoom: int
+    now: animation.Snapshot
+    clock: Callable[[], float] = wall_ms
+    was: animation.Snapshot | None = None
+    scene: animation.Scene = dataclasses.field(default_factory=animation.Scene)
+    stepped_at: float = 0.0
+    reached: bool = True
+    rested: bool = True
+
+    def start(self, state: model.State) -> None:
+        self.was, self.now, self.scene = None, host_snapshot(state), animation.Scene()
+        self.reached = self.rested = True
+
+    def step(self, before: model.State, state: model.State) -> None:
+        moment = self.clock()
+        self.settle(moment)
+        self.was, self.now = host_snapshot(before), host_snapshot(state)
+        self.stepped_at, self.reached, self.rested = moment, False, False
+
+    def pause(self) -> None:
+        self.settle(self.clock())
+
+    def settle(self, moment: float) -> None:
+        if not self.reached:
+            self.scene = animation.advance(self.assets, self.was, self.now, moment, self.scene)
+            self.reached = True
+
+    def frame(self, speed: float, marks: animation.Marks) -> np.ndarray:
+        moment = self.clock()
+        fraction = 1.0 if self.reached else min((moment - self.stepped_at) * speed / 1000, 1.0)
+        was = self.was
+
+        if fraction >= 1:
+            self.settle(moment)
+            was = animation.finished(was, self.now) if self.rested and was is not None else was
+            self.rested = True
+
+        return animation.draw(self.assets, was, self.now, fraction, moment, self.scene, marks, self.zoom)
+
+
+def ordered_cell(request: Request, cell: int, width: int) -> tuple[int, int] | None:
+    if request.kind == model.KIND_ATTACK:
+        return cell_xy(request.target_cell, width)
+
+    if request.kind == model.KIND_NONE or request.direction == model.ABSENT:
+        return None
+
+    x, y = cell_xy(cell, width)
+    dx, dy = model.DIRECTION_OFFSETS[request.direction]
+    return x + dx, y + dy
+
+
 @dataclasses.dataclass
 class Session:
     game: model.GameConfig
-    assets: rendering.RenderAssets
+    assets: rendering.RenderAssets | None
     key: Array
     state: model.State
     view: Readback
@@ -402,22 +480,35 @@ class Session:
     opponent: bool = False
     speed: float = 4.0
     record: Path = Path("play.gif")
-    fps: int = 12
+    fps: int = 25
     frames: list[np.ndarray] | None = None
+    recording_since: float = 0.0
     generator: np.random.Generator = dataclasses.field(default_factory=lambda: np.random.default_rng(0))
+    picture: Picture | None = None
 
     @property
     def bucket(self) -> model.BucketSpec:
         return self.game.bucket
 
+    @property
+    def selected_type(self) -> int | None:
+        if self.selected is None or not self.view.active[self.selected]:
+            return None
+
+        return int(self.view.unit_type[self.selected])
+
     def look(self, state: model.State) -> Readback:
-        return readback(state, self.legality(state, self.game).available)
+        return readback(state, self.legality(state, self.game).available, table_names(self.game))
 
     def restart(self) -> None:
         self.state = core.reset(self.key, self.game)
         self.view = self.look(self.state)
         self.requests.clear()
         self.selected = None
+
+        if self.picture is not None:
+            self.picture.start(self.state)
+
         say("episode reset to cycle 0", "head")
         reached = self.boundary()
 
@@ -431,6 +522,10 @@ class Session:
         slot = int(self.view.entity_at[y, x])
         self.selected = None if slot == model.ABSENT else slot
         report_selection(self)
+        unit_type = self.selected_type
+
+        if unit_type is not None and self.produced not in producible(self.game, unit_type):
+            self.cycle_produced()
 
     def queue(self, request: Request) -> None:
         if self.selected is None:
@@ -446,8 +541,59 @@ class Session:
             return
 
         self.requests[self.selected] = request
-        asked = asked_for(request, self.bucket.width)
+        asked = asked_for(request, self.view)
         say(f"queued   p{placement[0]} s#{placement[1]}  {asked}", "muted")
+
+    def cycle_produced(self) -> None:
+        choices = producible(self.game, self.selected_type)
+        self.produced = (
+            choices[(choices.index(self.produced) + 1) % len(choices)]
+            if self.produced in choices
+            else choices[0])
+        say(f"PRODUCE would produce {self.view.type_names[self.produced]}", "muted")
+
+    def marks(self) -> animation.Marks:
+        view = self.view
+        orders = {}
+
+        for slot, request in self.requests.items():
+            cell = ordered_cell(request, int(view.cell[slot]), self.bucket.width) if view.active[slot] else None
+
+            if cell is not None:
+                orders[int(view.birth[slot])] = cell
+
+        slot = self.selected
+        selected = int(view.birth[slot]) if slot is not None and view.active[slot] else None
+        return animation.Marks(selected, MappingProxyType(orders))
+
+    def aims(self) -> dict[int, tuple[int, int]]:
+        unit_type = self.selected_type
+        return {} if unit_type is None else aims_of(self.game, unit_type)
+
+    def aim(self, direction: int) -> bool:
+        slot, unit_type = self.selected, self.selected_type
+
+        if slot is None or unit_type is None:
+            return False
+
+        offset = aims_of(self.game, unit_type).get(direction)
+
+        if offset is None:
+            return False
+
+        x, y = cell_xy(int(self.view.cell[slot]), self.bucket.width)
+        tx, ty = x + offset[0], y + offset[1]
+
+        if not (0 <= tx < self.bucket.width and 0 <= ty < self.bucket.height):
+            say(
+                f"the {self.view.type_names[unit_type]}'s {DIRECTION_NAMES[direction]} aim "
+                f"names ({tx},{ty}), off the board - pick another aim",
+                "muted")
+            return True
+
+        self.aiming = False
+        self.queue(Request(kind=model.KIND_ATTACK, target_cell=ty * self.bucket.width + tx))
+        return True
 
     def boundary(self) -> str | None:
         if bool(self.state.game_over):
@@ -482,10 +628,14 @@ class Session:
 
         commands = commands_of(requests, self.bucket)
         was = self.view
+        before = self.state
         result = self.stepper(self.key, self.state, commands, self.game)
         self.state = result.next_state
         self.view = self.look(self.state)
         self.requests.clear()
+
+        if self.picture is not None:
+            self.picture.step(before, self.state)
         lines = transitions(was, self.view, requests, self.bucket)
 
         if bool(result.terminated) or bool(result.truncated):
@@ -542,7 +692,7 @@ def report_selection(session: Session) -> None:
         else f"slot {slot} = p{placement[0]} s#{placement[1]}")
     x, y = cell_xy(int(view.cell[slot]), bucket.width)
     say(
-        f"selected {address}  {model.TYPE_NAMES[int(view.unit_type[slot])]}  "
+        f"selected {address}  {view.type_names[int(view.unit_type[slot])]}  "
         f"birth {int(view.birth[slot])}  cell ({x},{y})={int(view.cell[slot])}  "
         f"hp {int(view.hit_points[slot])}  "
         f"carrying {int(view.carried_resources[slot])}",
@@ -572,8 +722,9 @@ HELP_LINES: tuple[tuple[str, str], ...] = (
     ("arrows / wasd    queue MOVE in that direction (also sets the heading)", "bold"),
     ("n                queue NONE(10) - a real Pending action, not a NOOP", "bold"),
     ("h / r / p        queue HARVEST / RETURN / PRODUCE along the heading", "bold"),
-    ("t                cycle the type a PRODUCE would produce", "bold"),
+    ("t                cycle the types the selected unit produces", "bold"),
     ("x then click     queue ATTACK at the clicked cell", "bold"),
+    ("x then arrow     queue a Siege's ATTACK along that aim", "bold"),
     ("backspace        drop the selected unit's queued Command", "bold"),
     ("", "muted"),
     ("space            advance exactly one cycle", "bold"),
@@ -627,14 +778,29 @@ class Board:
             f"commanding p{session.player} - {mode}")
 
     def frame(self) -> np.ndarray:
+        picture = self.session.picture
+
+        if picture is not None:
+            return picture.frame(self.session.speed, self.session.marks())
+
         return np.asarray(self.session.renderer(self.session.state, self.session.game, self.session.assets))
 
     def draw(self) -> None:
         image = self.frame()
         self.screen.blit(pygame.surfarray.make_surface(image.transpose(1, 0, 2)), (0, 0))
-        self.draw_marks()
+
+        if self.session.picture is None:
+            self.draw_marks()
+
         self.retitle()
         pygame.display.flip()
+
+    def pixels(self) -> np.ndarray:
+        return np.ascontiguousarray(pygame.surfarray.array3d(self.screen).transpose(1, 0, 2))
+
+    def pause(self) -> None:
+        if self.session.picture is not None:
+            self.session.picture.pause()
 
     def cell_rect(self, cell: int) -> pygame.Rect:
         x, y = cell_xy(cell, self.session.bucket.width)
@@ -712,7 +878,19 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--cycles-per-second", type=float, default=4.0)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--record", type=Path, default=Path("play.gif"))
-    parser.add_argument("--fps", type=int, default=12)
+    parser.add_argument(
+        "--fps",
+        type=int,
+        default=25,
+        help="how many times a second of wall time the recording key captures the window")
+    parser.add_argument(
+        "--asset-set",
+        default="medieval",
+        help="the animated window's Asset set: a built-in name or a folder")
+    parser.add_argument(
+        "--tiles",
+        action="store_true",
+        help="show the static picture of the Tile set, which the Pixel observation draws")
     parser.add_argument(
         "--self-check",
         type=int,
@@ -729,7 +907,7 @@ def build_session(arguments: argparse.Namespace) -> Session:
         utt=arguments.utt,
         conflict_strategy=arguments.conflict_strategy,
         max_cycles=arguments.max_cycles)
-    assets = rendering.prepare_assets(game.bucket, cell_pixels=arguments.cell_pixels)
+    assets = rendering.prepare_assets(game.bucket, cell_pixels=arguments.cell_pixels) if arguments.tiles else None
     key = jax.random.key(arguments.seed)
     legality = jax.jit(core.legal_commands)
     state = core.reset(key, game)
@@ -738,7 +916,7 @@ def build_session(arguments: argparse.Namespace) -> Session:
         assets=assets,
         key=key,
         state=state,
-        view=readback(state, legality(state, game).available),
+        view=readback(state, legality(state, game).available, table_names(game)),
         stepper=jax.jit(core.step),
         legality=legality,
         renderer=jax.jit(rendering.render),
@@ -748,13 +926,57 @@ def build_session(arguments: argparse.Namespace) -> Session:
         generator=np.random.default_rng(arguments.seed))
 
 
+def recording_refusal(fps: int) -> str | None:
+    if fps > 0 and (1000 / fps) % GIF_TICK_MS == 0 and 1000 / fps >= GIF_SHORTEST_FRAME_MS:
+        return None
+
+    frame_ms = f"{1000 / fps:.4g} ms" if fps > 0 else "no frame time"
+    return (
+        f"--fps {fps} gives the recording a frame time of {frame_ms}, which a GIF "
+        f"cannot store: a GIF frame lasts a whole multiple of {GIF_TICK_MS} ms, from "
+        f"{GIF_SHORTEST_FRAME_MS} ms up. Use 50, 25, 20, 10, 5, 4, 2 or 1.")
+
+
+def animated_picture(session: Session, arguments: argparse.Namespace) -> Picture | str:
+    try:
+        assets = animation.prepare_assets(session.game, arguments.asset_set)
+    except animation.AssetSetError as error:
+        return f"--asset-set {arguments.asset_set} is refused: {error}"
+
+    if arguments.cell_pixels < assets.cell or arguments.cell_pixels % assets.cell:
+        return (
+            f"--cell-pixels {arguments.cell_pixels} is not a whole multiple of the "
+            f"{assets.cell}-pixel cell of the Asset set {arguments.asset_set}: the "
+            f"animated window enlarges the set's pixels by a whole factor")
+
+    return Picture(assets, arguments.cell_pixels // assets.cell, host_snapshot(session.state))
+
+
 def self_check(session: Session, cycles: int) -> int:
     start = session.view.time
     before = session.view.cell.copy()
     lines: list[tuple[str, str]] = []
-    for _ in range(cycles):
+    picture = session.picture
+    period = 1000 / session.speed
+    moment = 0.0
+    first: np.ndarray | None = None
+    drawn = changed = 0
+
+    if picture is not None:
+        picture.clock = lambda: moment
+        first = picture.frame(session.speed, session.marks())
+        drawn = 1
+
+    for index in range(cycles):
         session.requests.update(patrolling(session.view, session.bucket))
+        moment = index * period
         lines = session.advance()
+
+        if picture is not None:
+            for share in (0.5, 1.0):
+                moment = (index + share) * period
+                drawn += 1
+                changed += not np.array_equal(picture.frame(session.speed, session.marks()), first)
 
     moved = int(np.sum((session.view.cell != before) & session.view.active))
     elapsed = session.view.time - start
@@ -763,6 +985,9 @@ def self_check(session: Session, cycles: int) -> int:
 
     report_status(session)
     say(f"self-check: {elapsed} cycles, {moved} units at a new cell")
+
+    if picture is not None:
+        say(f"self-check: {drawn} animated frames drawn, {changed} differ from the first")
 
     if elapsed != cycles:
         print(f"FAILED: clock advanced {elapsed}, expected {cycles}", file=sys.stderr)
@@ -773,6 +998,12 @@ def self_check(session: Session, cycles: int) -> int:
             f"FAILED: no MOVE completed in {cycles} cycles - the shortest "
             f"moveTime in either supported table is 8, so a shorter run than "
             f"that proves nothing",
+            file=sys.stderr)
+        return 1
+
+    if picture is not None and changed == 0:
+        print(
+            f"FAILED: none of the {drawn} animated frames differs from the first",
             file=sys.stderr)
         return 1
 
@@ -826,6 +1057,10 @@ def handle_key(session: Session, board: Board, event: pygame.event.Event) -> boo
 
     if key == pygame.K_RETURN:
         session.running = not session.running
+
+        if not session.running:
+            board.pause()
+
         say(f"{'running' if session.running else 'paused'}", "head")
         return True
 
@@ -858,6 +1093,9 @@ def handle_key(session: Session, board: Board, event: pygame.event.Event) -> boo
         session.restart()
         return True
 
+    if key in MOVE_KEYS and session.aiming and session.aim(MOVE_KEYS[key]):
+        return True
+
     if key in MOVE_KEYS:
         session.heading = MOVE_KEYS[key]
         session.queue(Request(kind=model.KIND_MOVE, direction=session.heading))
@@ -877,14 +1115,16 @@ def handle_key(session: Session, board: Board, event: pygame.event.Event) -> boo
         return True
 
     if key == pygame.K_t:
-        index = (PRODUCIBLE.index(session.produced) + 1) % len(PRODUCIBLE)
-        session.produced = PRODUCIBLE[index]
-        say(f"PRODUCE would produce {model.TYPE_NAMES[session.produced]}", "muted")
+        session.cycle_produced()
         return True
 
     if key == pygame.K_x:
         session.aiming = True
-        say("click a cell to aim the ATTACK", "muted")
+        say(
+            "press a direction key or click a cell to aim the ATTACK"
+            if session.aims()
+            else "click a cell to aim the ATTACK",
+            "muted")
         return True
 
     if key == pygame.K_BACKSPACE:
@@ -895,24 +1135,32 @@ def handle_key(session: Session, board: Board, event: pygame.event.Event) -> boo
         return True
 
     if key == pygame.K_g:
-        iio.imwrite("play-frame.png", board.frame(), extension=".png")
+        iio.imwrite("play-frame.png", board.pixels(), extension=".png")
         say("wrote play-frame.png", "muted")
         return True
 
     if key == pygame.K_m:
-        toggle_recording(session, board)
+        toggle_recording(session)
         return True
 
     return True
 
 
-def toggle_recording(session: Session, board: Board) -> None:
+def toggle_recording(session: Session) -> None:
     if session.frames is None:
-        session.frames = [board.frame()]
+        session.frames = []
+        session.recording_since = wall_ms()
         say("recording", "head")
         return
 
     write_recording(session)
+
+
+def capture(session: Session, board: Board, moment: float) -> None:
+    due = int((moment - session.recording_since) * session.fps // 1000) + 1 - len(session.frames)
+
+    if due > 0:
+        session.frames.extend([board.pixels()] * due)
 
 
 def write_recording(session: Session) -> None:
@@ -943,10 +1191,25 @@ def handle_click(session: Session, board: Board, position: tuple[int, int]) -> N
 
 def main() -> int:
     arguments = parse_arguments()
+    refusal = recording_refusal(arguments.fps)
+
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 1
+
     jax.config.update("jax_platforms", arguments.device)
     say("compiling the cycle...", "muted")
     session = build_session(arguments)
     report_configuration(session, arguments.map)
+
+    if not arguments.tiles:
+        picture = animated_picture(session, arguments)
+
+        if isinstance(picture, str):
+            print(picture, file=sys.stderr)
+            return 1
+
+        session.picture = picture
 
     if arguments.self_check:
         return self_check(session, arguments.self_check)
@@ -983,10 +1246,11 @@ def main() -> int:
                 elapsed = 0.0
                 step_and_report(session)
 
-        if session.frames is not None:
-            session.frames.append(board.frame())
-
         board.draw()
+
+        if session.frames is not None:
+            capture(session, board, wall_ms())
+
         clock.tick(60)
 
     write_recording(session)

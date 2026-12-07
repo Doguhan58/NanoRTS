@@ -17,6 +17,12 @@ __device__ inline bool produce_type_is_valid(const UnitTable& table, const Actor
     return produced_type >= 0 && produced_type < table.types && table.produces(actor.unit_type, produced_type) && balance >= table.at(produced_type, kCost);
 }
 
+__device__ inline uint32_t placement_ask(const UnitTable& table, const Extension& rules, int actor_type, int32_t player, int32_t cell, int32_t width, int32_t direction, int32_t produced_type) {
+    const int32_t target = reserved_position(cell, direction, width);
+    const bool placed = produced_type >= 0 && produced_type < table.types && rules.is(produced_type, kPlaced) && table.produces(actor_type, produced_type);
+    return ask_word(placed, true, player, padded_centre(floor_mod(target, width), floor_div(target, width), width));
+}
+
 template <typename Slot, typename Cell>
 __device__ Removal produce_complete(const Member<Slot, Cell>& member, Row& row) {
     const LaneState<Slot, Cell>& state = member.state;

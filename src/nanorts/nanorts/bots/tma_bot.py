@@ -145,9 +145,15 @@ _WORKER_PHASE: Final[str] = "workers"
 
 _TARGET: Final[str] = "nanorts_tma_act"
 _ACT_COLUMNS: Final[tuple[str, ...]] = ("unit_attack_damage", "unit_attack_time")
-_BYTES_PER_CELL: Final[int] = 10
+_BYTES_PER_CELL: Final[int] = 6
 _BYTES_PER_SLOT: Final[int] = 15
 _BYTES_PER_ENTITY: Final[int] = 20
+_MAX_SIDE: Final[int] = 255
+_MAX_CELLS: Final[int] = 2**15 - 1
+_MAX_ENTITIES: Final[int] = 2**15 - 1
+_ROW_ALIGNMENT: Final[int] = 16
+_ORDER_SCRATCH: Final[jax.ShapeDtypeStruct] = jax.ShapeDtypeStruct((2,), jnp.int32)
+_MEASURED_DISTANCE_CELLS: Final[int] = 7021
 
 
 class MacroMemory(NamedTuple):
@@ -508,7 +514,7 @@ def _real_distance(seen: _Seen, main: Array, needed: Array, game: GameConfig) ->
     first = bucket.neutral_capacity + (1 - seen.player) * capacity
     slots = first + jnp.arange(capacity, dtype=jnp.int32)
     cells, enemy = seen.cell[slots], seen.enemy[slots] & needed
-    if not pathfinding.fits_kernel(bucket):
+    if bucket.cell_count > _MEASURED_DISTANCE_CELLS or not pathfinding.fits_kernel(bucket):
         return _bounded_distance(seen.free, main, cells, enemy, bucket)
     kernel, program = _distance_stages(bucket)
     return kernels.dispatch(
@@ -1567,21 +1573,79 @@ def _init(game: GameConfig) -> MacroMemory:
 
 def _act(key: Array, memory: MacroMemory, state: State, game: GameConfig, player: Array | int) -> tuple[MacroMemory, Commands]:
     del key
-    if not _fits(game.bucket):
+    if _fits(game.bucket):
+        kernel = _act_by_kernel
+    elif _fits_wide(game.bucket):
+        kernel = _act_by_wide_kernel
+    else:
         return _act_by_program(memory, state, game, player)
     return kernels.dispatch(
-        memory, state, game, player, kernel=_act_by_kernel, program=_act_by_program
+        memory, state, game, player, kernel=kernel, program=_act_by_program
     )
 
 
 def _fits(bucket: BucketSpec) -> bool:
-    return whole_act.fits(
-        bucket,
-        bytes_per_cell=_BYTES_PER_CELL,
-        lane_bytes=0,
-        bytes_per_slot=_BYTES_PER_SLOT,
-        bytes_per_entity=_BYTES_PER_ENTITY,
+    return (
+        bucket.width <= _MAX_SIDE
+        and bucket.height <= _MAX_SIDE
+        and bucket.cell_count <= _MAX_CELLS
+        and whole_act.fits(
+            bucket,
+            bytes_per_cell=_BYTES_PER_CELL,
+            lane_bytes=0,
+            bytes_per_slot=_BYTES_PER_SLOT,
+            bytes_per_entity=_BYTES_PER_ENTITY,
+            max_threads=whole_act.BIG_MAX_THREADS,
+        )
     )
+
+
+def _fits_wide(bucket: BucketSpec) -> bool:
+    return (
+        bucket.width <= _MAX_SIDE
+        and bucket.height <= _MAX_SIDE
+        and bucket.cell_count <= _MAX_CELLS
+        and bucket.entity_capacity <= _MAX_ENTITIES
+        and whole_act.fits(
+            bucket,
+            bytes_per_cell=0,
+            lane_bytes=0,
+            bytes_per_slot=0,
+            max_threads=whole_act.BIG_MAX_THREADS,
+        )
+    )
+
+
+def _row_bytes(bucket: BucketSpec) -> int:
+    rows = (
+        _BYTES_PER_CELL * bucket.cell_count
+        + _BYTES_PER_SLOT * bucket.per_player_capacity
+        + _BYTES_PER_ENTITY * bucket.entity_capacity
+    )
+    return -(-rows // _ROW_ALIGNMENT) * _ROW_ALIGNMENT
+
+
+def _act_by_wide_kernel(memory: MacroMemory, state: State, game: GameConfig, player: Array | int) -> tuple[MacroMemory, Commands]:
+    memory, commands, _ = whole_act.call(
+        _TARGET,
+        memory,
+        state,
+        game,
+        player,
+        attributes={},
+        operands=_operands(state, game),
+        results=[jax.ShapeDtypeStruct((_row_bytes(game.bucket),), jnp.uint8), _ORDER_SCRATCH],
+    )
+    return memory, commands
+
+
+def _operands(state: State, game: GameConfig) -> list[Array]:
+    return [
+        state.hit_points,
+        state.pending_completes_at,
+        state.time,
+        whole_act.unit_table(game, _ACT_COLUMNS),
+    ]
 
 
 def _act_by_kernel(memory: MacroMemory, state: State, game: GameConfig, player: Array | int) -> tuple[MacroMemory, Commands]:
@@ -1592,12 +1656,7 @@ def _act_by_kernel(memory: MacroMemory, state: State, game: GameConfig, player: 
         game,
         player,
         attributes={},
-        operands=[
-            state.hit_points,
-            state.pending_completes_at,
-            state.time,
-            whole_act.unit_table(game, _ACT_COLUMNS),
-        ],
+        operands=_operands(state, game),
     )
 
 

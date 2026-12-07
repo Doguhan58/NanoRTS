@@ -9,11 +9,12 @@ namespace {
 namespace ffi = xla::ffi;
 namespace draw = nanorts::random_draw;
 using nanorts::whole_act::Extents;
+using nanorts::whole_act::kWarp;
 using nanorts::whole_act::Lanes;
 using nanorts::whole_act::StateRows;
 
 constexpr int64_t kBytesPerCell = 1;
-constexpr int64_t kLaneBytes = 32;
+constexpr int64_t kLaneBytes = 160;
 constexpr int64_t kBytesPerSlot = 13;
 
 constexpr int64_t kEveryUnit = 0;
@@ -52,12 +53,13 @@ constexpr int32_t kHarvestColumn = kMoveColumn + kDirections;
 constexpr int32_t kReturnColumn = kHarvestColumn + kDirections;
 constexpr int32_t kProduceDirectionColumn = kReturnColumn + kDirections;
 constexpr int32_t kProduceTypeColumn = kProduceDirectionColumn + kDirections;
+constexpr int32_t kMaskWords = 3;
 
 constexpr int kOffsetAxes = 2;
 
 constexpr uint8_t kClaims = 1;
-constexpr uint8_t kFree = 2;
-constexpr uint8_t kFiller = 4;
+
+constexpr uint32_t kWholeWarp = 0xffffffffu;
 
 constexpr int64_t shared_bytes(int64_t cells, int64_t capacity) {
     return kBytesPerCell * cells + kLaneBytes + kBytesPerSlot * capacity;
@@ -65,6 +67,7 @@ constexpr int64_t shared_bytes(int64_t cells, int64_t capacity) {
 
 struct Window {
     int32_t words;
+    int32_t attack_column;
     int32_t offsets;
     int32_t candidates;
 };
@@ -84,6 +87,7 @@ struct Facts {
     uint32_t reserved[nanorts::whole_act::kPlayers];
     unsigned long long pick;
     int32_t keepable;
+    uint32_t listed[nanorts::whole_act::kBigMaxThreads / kWarp];
 };
 
 static_assert(sizeof(Facts) <= kLaneBytes, "the lane's facts outgrew their bytes");
@@ -260,7 +264,6 @@ __device__ void mark_pending_claims(const Lane<Slot, Cell>& lane, const Shared& 
 template <typename Slot, typename Cell>
 __device__ int32_t drawn_candidate(const Lane<Slot, Cell>& lane, draw::Key key, uint32_t first, int32_t local, const Window& window) {
     const int32_t types = lane.size.types;
-    const int32_t attack_column = kProduceTypeColumn + types;
     const uint32_t* row = lane.row(local, window.words);
     draw::Best best;
     int32_t index = 0;
@@ -273,7 +276,7 @@ __device__ int32_t drawn_candidate(const Lane<Slot, Cell>& lane, draw::Key key, 
     };
 
     for (int32_t offset = 0; offset < window.offsets; ++offset) {
-        offer(is_set(row, attack_column + offset));
+        offer(is_set(row, window.attack_column + offset));
     }
 
     for (int32_t direction = 0; direction < kDirections; ++direction) {
@@ -351,6 +354,23 @@ __device__ bool claims_before(const Shared& shared, int32_t earlier, int32_t lat
     return (shared.marks[earlier] & kClaims) != 0 && (shared.marks[later] & kClaims) != 0 && shared.claimed[earlier] == shared.claimed[later] && shared.birth[earlier] < shared.birth[later];
 }
 
+__device__ void list_slots(const Shared& shared, bool listed) {
+    const uint32_t lanes = __ballot_sync(kWholeWarp, listed);
+
+    if (threadIdx.x % kWarp == 0) {
+        shared.facts->listed[threadIdx.x / kWarp] = lanes;
+    }
+}
+
+template <typename Visit>
+__device__ void for_each_listed(const Shared& shared, int32_t capacity, Visit visit) {
+    for (int32_t word = 0; word * kWarp < capacity; ++word) {
+        for (uint32_t lanes = shared.facts->listed[word]; lanes != 0u; lanes &= lanes - 1u) {
+            visit(word * kWarp + __ffs(lanes) - 1);
+        }
+    }
+}
+
 __device__ void write_commands(int32_t* commands, int64_t lane_index, int32_t capacity, int32_t player, bool issued, bool kept, const Choice& choice, int32_t request_order) {
     using nanorts::whole_act::kCommandFields;
     using nanorts::whole_act::kPlayers;
@@ -402,16 +422,15 @@ __device__ void act_on_every_unit(const Lane<Slot, Cell>& lane, const Shared& sh
         shared.birth[local] = birth;
         shared.claimed[local] = choice.claimed_cell;
         shared.cost[local] = choice.cost;
-        shared.marks[local] = (choice.claimed_cell != kAbsent ? kClaims : 0) | (free ? kFree : 0);
+        shared.marks[local] = choice.claimed_cell != kAbsent ? kClaims : 0;
     }
 
+    list_slots(shared, free && choice.claimed_cell != kAbsent);
     __syncthreads();
     bool taken = false;
 
-    if (owns) {
-        for (int32_t earlier = 0; earlier < capacity; ++earlier) {
-            taken |= (shared.marks[earlier] & kFree) != 0 && claims_before(shared, earlier, local);
-        }
+    if (owns && choice.claimed_cell != kAbsent) {
+        for_each_listed(shared, capacity, [&](int32_t earlier) { taken |= claims_before(shared, earlier, local); });
     }
 
     bool kept = false;
@@ -488,30 +507,30 @@ __device__ void act_on_one_unit(const Lane<Slot, Cell>& lane, const Shared& shar
 
     if (owns) {
         shared.birth[local] = birth;
-        shared.marks[local] = filler ? kFiller : 0;
     }
 
+    list_slots(shared, filler);
     __syncthreads();
 
     if (!owns) {
         return;
     }
 
-    const int32_t order = filler ? birth : kLast;
     int32_t rank = 0;
 
-    for (int32_t slot = 0; slot < capacity; ++slot) {
-        const int32_t before = (shared.marks[slot] & kFiller) != 0 ? shared.birth[slot] : kLast;
-        rank += before < order || (before == order && slot < local);
+    if (filler) {
+        for_each_listed(shared, capacity, [&](int32_t slot) {
+            const int32_t before = shared.birth[slot];
+            rank += before < birth || (before == birth && slot < local);
+        });
     }
 
     write_commands(commands, lane_index, capacity, lane.player, available, chosen_unit && consistent, choice, chosen_unit ? 0 : rank + 1);
 }
 
 template <typename Slot, typename Cell>
-__global__ void __launch_bounds__(nanorts::whole_act::kMaxThreads) act_kernel(Inputs<Slot, Cell> in, int32_t* commands, Extents size, Window window, int32_t units) {
+__device__ __forceinline__ void act_lane(const Inputs<Slot, Cell>& in, int32_t* commands, const Extents& size, const Window& window, int32_t units, int64_t lane_index) {
     extern __shared__ uint64_t memory[];
-    const int64_t lane_index = blockIdx.x;
     const Lane<Slot, Cell> lane(in, lane_index, size);
     const Shared shared = Shared::carve(memory, size);
     mark_pending_claims(lane, shared);
@@ -525,10 +544,35 @@ __global__ void __launch_bounds__(nanorts::whole_act::kMaxThreads) act_kernel(In
     }
 }
 
-template <typename Slot, typename Cell>
-ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, int32_t* commands, const Extents& size, const Window& window, int64_t units, int64_t lanes) {
-    Inputs<Slot, Cell> in{};
+template <typename Slot, typename Cell, int Bound>
+__global__ void __launch_bounds__(Bound) act_kernel(Inputs<Slot, Cell> in, int32_t* commands, Extents size, Window window, int32_t units) {
+    act_lane(in, commands, size, window, units, blockIdx.x);
+}
 
+constexpr int kGroupsPerLaunch = 16;
+
+template <typename Slot, typename Cell>
+struct Groups {
+    Inputs<Slot, Cell> in[kGroupsPerLaunch];
+    int32_t* commands[kGroupsPerLaunch];
+    int32_t units[kGroupsPerLaunch];
+    uint32_t first_block[kGroupsPerLaunch];
+};
+
+template <typename Slot, typename Cell, int Bound>
+__global__ void __launch_bounds__(Bound) act_groups_kernel(const __grid_constant__ Groups<Slot, Cell> groups, Extents size, Window window) {
+    int32_t group = 0;
+
+#pragma unroll
+    for (int32_t later = 1; later < kGroupsPerLaunch; ++later) {
+        group += blockIdx.x >= groups.first_block[later];
+    }
+
+    act_lane(groups.in[group], groups.commands[group], size, window, groups.units[group], blockIdx.x - groups.first_block[group]);
+}
+
+template <typename Slot, typename Cell>
+ffi::Error bind_inputs(nanorts::whole_act::Operands& operands, const Extents& size, const Window& window, Inputs<Slot, Cell>& in) {
     if (auto e = nanorts::whole_act::bind_state(operands, size, in.state); e.failure()) {
         return e;
     }
@@ -555,7 +599,14 @@ ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, i
         return e;
     }
 
-    if (auto e = operands.next(int64_t{window.offsets} * kOffsetAxes, in.offsets); e.failure()) {
+    return operands.next(int64_t{window.offsets} * kOffsetAxes, in.offsets);
+}
+
+template <typename Slot, typename Cell, int Bound>
+ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, int32_t* commands, const Extents& size, const Window& window, int64_t units, int64_t lanes) {
+    Inputs<Slot, Cell> in{};
+
+    if (auto e = bind_inputs(operands, size, window, in); e.failure()) {
         return e;
     }
 
@@ -563,11 +614,11 @@ ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, i
     const int64_t shared = shared_bytes(size.cells, size.capacity);
     static nanorts::whole_act::SharedOptIn opt_in;
 
-    if (auto e = opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell>), shared); e.failure()) {
+    if (auto e = opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell, Bound>), shared); e.failure()) {
         return e;
     }
 
-    act_kernel<Slot, Cell><<<static_cast<unsigned>(lanes), threads, static_cast<size_t>(shared), stream>>>(in, commands, size, window, static_cast<int32_t>(units));
+    act_kernel<Slot, Cell, Bound><<<static_cast<unsigned>(lanes), threads, static_cast<size_t>(shared), stream>>>(in, commands, size, window, static_cast<int32_t>(units));
     return nanorts::launched();
 }
 
@@ -607,11 +658,12 @@ ffi::Error check_extras(const nanorts::whole_act::Operands& operands, int64_t ca
 
     window.offsets = static_cast<int32_t>(steps[1]);
     window.candidates = window.offsets + 2 * kDirections + kDirections * static_cast<int32_t>(types) + kDirections + 1;
-    const int64_t columns = kProduceTypeColumn + types + window.offsets;
+    const bool mask = kProduceTypeColumn + types <= kWordBits && window.offsets <= 2 * kWordBits;
+    window.attack_column = mask ? kWordBits : static_cast<int32_t>(kProduceTypeColumn + types);
     const auto rows = words->dimensions();
 
-    if (words->element_type() != ffi::DataType::U32 || rows.size() != 4u || rows[1] != nanorts::whole_act::kPlayers || rows[2] != capacity || rows[3] != (columns + kWordBits - 1) / kWordBits) {
-        return operands.refused("the Legality words are `[lanes, 2, C, W]` uint32, with W words holding a row of the table's types and offsets");
+    if (words->element_type() != ffi::DataType::U32 || rows.size() != 4u || rows[1] != nanorts::whole_act::kPlayers || rows[2] != capacity || rows[3] != (mask ? kMaskWords : (window.attack_column + window.offsets + kWordBits - 1) / kWordBits)) {
+        return operands.refused("the Legality words are `[lanes, 2, C, W]` uint32: the mask form's 3 words where the 22 + T head columns fit word 0 and the attack window words 1 and 2, else W words holding a row of the table's types and offsets");
     }
 
     window.words = static_cast<int32_t>(rows[3]);
@@ -620,6 +672,59 @@ ffi::Error check_extras(const nanorts::whole_act::Operands& operands, int64_t ca
         return operands.refused("the key is uint32 data and the log weights float32");
     }
 
+    return ffi::Error::Success();
+}
+
+struct Call {
+    Extents size{};
+    Window window{};
+    ffi::DataType slot = ffi::DataType::INVALID;
+    ffi::DataType cell = ffi::DataType::INVALID;
+    int64_t lanes = 0;
+    int32_t* commands = nullptr;
+};
+
+ffi::Error bind_call(std::string_view target, ffi::RemainingArgs args, ffi::RemainingRets results, int64_t group, int64_t units, Call& call) {
+    auto commands = results.get<ffi::AnyBuffer>(group);
+
+    if (!commands.has_value()) {
+        return commands.error();
+    }
+
+    ffi::AnyBuffer table_rows = *args.get<ffi::AnyBuffer>(group * kReadOperands + nanorts::whole_act::kStateOperands);
+    const auto issued = (*commands)->dimensions();
+    const auto table = table_rows.dimensions();
+
+    if ((*commands)->element_type() != ffi::S32 || issued.size() != 4 || issued[1] != nanorts::whole_act::kCommandFields || issued[2] != nanorts::whole_act::kPlayers || table.size() != 3 || table[2] != kTableColumns || table_rows.element_type() != ffi::S32) {
+        return ffi::Error::InvalidArgument("the Commands are `[lanes, 6, 2, C]` int32 and the unit table `[1, T, 6]` int32");
+    }
+
+    const int64_t lanes = issued[0];
+    nanorts::whole_act::Operands operands(target, args, lanes, group * kReadOperands);
+    Extents& size = call.size;
+
+    if (auto e = nanorts::whole_act::read_state(operands, size, call.slot, call.cell); e.failure()) {
+        return e;
+    }
+
+    size.capacity = static_cast<int32_t>(issued[3]);
+    size.neutral = size.entities - nanorts::whole_act::kPlayers * size.capacity;
+    size.types = static_cast<int32_t>(table[1]);
+
+    if (auto e = check_extras(operands, size.capacity, size.types, call.window); e.failure()) {
+        return e;
+    }
+
+    const int64_t shared = shared_bytes(size.cells, size.capacity);
+
+    if (size.cells <= 0 || size.capacity <= 0 || size.neutral < 0 || size.types <= 0 || shared > nanorts::whole_act::kSharedOptInLimit || nanorts::whole_act::threads_for(size.capacity) > nanorts::whole_act::kBigMaxThreads || (units != kEveryUnit && units != kOneUnit)) {
+        return ffi::Error::InvalidArgument(
+            "an act of every unit or of one, over a lane whose act fits one block's threads "
+            "and shared memory");
+    }
+
+    call.commands = static_cast<int32_t*>((*commands)->untyped_data());
+    call.lanes = lanes;
     return ffi::Error::Success();
 }
 
@@ -637,71 +742,174 @@ ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets 
             "Commands");
     }
 
-    auto commands = results.get<ffi::AnyBuffer>(0);
+    Call call;
 
-    if (!commands.has_value()) {
-        return commands.error();
-    }
-
-    ffi::AnyBuffer table_rows = *args.get<ffi::AnyBuffer>(nanorts::whole_act::kStateOperands);
-    const auto issued = (*commands)->dimensions();
-    const auto table = table_rows.dimensions();
-
-    if ((*commands)->element_type() != ffi::S32 || issued.size() != 4 || issued[1] != nanorts::whole_act::kCommandFields || issued[2] != nanorts::whole_act::kPlayers || table.size() != 3 || table[2] != kTableColumns || table_rows.element_type() != ffi::S32) {
-        return ffi::Error::InvalidArgument("the Commands are `[lanes, 6, 2, C]` int32 and the unit table `[1, T, 6]` int32");
-    }
-
-    const int64_t lanes = issued[0];
-    nanorts::whole_act::Operands operands(kTarget, args, lanes);
-    Extents size{};
-    ffi::DataType slot = ffi::DataType::INVALID;
-    ffi::DataType cell = ffi::DataType::INVALID;
-
-    if (auto e = nanorts::whole_act::read_state(operands, size, slot, cell); e.failure()) {
+    if (auto e = bind_call(kTarget, args, results, 0, units, call); e.failure()) {
         return e;
     }
 
-    size.capacity = static_cast<int32_t>(issued[3]);
-    size.neutral = size.entities - nanorts::whole_act::kPlayers * size.capacity;
-    size.types = static_cast<int32_t>(table[1]);
-    Window window{};
-
-    if (auto e = check_extras(operands, size.capacity, size.types, window); e.failure()) {
-        return e;
-    }
-
-    const int64_t shared = shared_bytes(size.cells, size.capacity);
-
-    if (size.cells <= 0 || size.capacity <= 0 || size.neutral < 0 || size.types <= 0 || shared > nanorts::whole_act::kSharedOptInLimit || nanorts::whole_act::threads_for(size.capacity) > nanorts::whole_act::kMaxThreads || (units != kEveryUnit && units != kOneUnit)) {
-        return ffi::Error::InvalidArgument(
-            "an act of every unit or of one, over a lane whose act fits one block's threads "
-            "and shared memory");
-    }
-
-    int32_t* written = static_cast<int32_t*>((*commands)->untyped_data());
-
-    if (lanes == 0) {
+    if (call.lanes == 0) {
         return ffi::Error::Success();
     }
 
-    using ffi::DataType;
-
-    if (slot == DataType::S16 && cell == DataType::S16) {
-        return launch<int16_t, int16_t>(stream, operands, written, size, window, units, lanes);
-    }
-
-    if (slot == DataType::S16) {
-        return launch<int16_t, int32_t>(stream, operands, written, size, window, units, lanes);
-    }
-
-    if (cell == DataType::S16) {
-        return launch<int32_t, int16_t>(stream, operands, written, size, window, units, lanes);
-    }
-
-    return launch<int32_t, int32_t>(stream, operands, written, size, window, units, lanes);
+    nanorts::whole_act::Operands operands(kTarget, args, call.lanes);
+    return nanorts::whole_act::with_instance<nanorts::whole_act::kBigMaxThreads>(call.slot, call.cell, call.size.capacity, [&](auto slot_type, auto cell_type, auto bound) {
+        return launch<decltype(slot_type), decltype(cell_type), decltype(bound)::value>(stream, operands, call.commands, call.size, call.window, units, call.lanes);
+    });
 }
 
-const nanorts::Kernels nanorts_random_act_kernels("nanorts_random_act", {nanorts::kernel(act_kernel<int16_t, int16_t>), nanorts::kernel(act_kernel<int16_t, int32_t>), nanorts::kernel(act_kernel<int32_t, int16_t>), nanorts::kernel(act_kernel<int32_t, int32_t>)});
+bool same_extents(const Call& a, const Call& b) {
+    return a.size.width == b.size.width && a.size.height == b.size.height && a.size.cells == b.size.cells && a.size.entities == b.size.entities && a.size.neutral == b.size.neutral && a.size.capacity == b.size.capacity && a.size.types == b.size.types && a.window.words == b.window.words && a.window.offsets == b.window.offsets && a.window.candidates == b.window.candidates && a.slot == b.slot && a.cell == b.cell;
+}
+
+template <typename Slot, typename Cell, int Bound>
+ffi::Error launch_groups(cudaStream_t stream, std::string_view target, ffi::RemainingArgs args, const std::vector<Call>& calls, const std::vector<int64_t>& units, const std::vector<int64_t>& order) {
+    const Extents& size = calls[0].size;
+    const Window& window = calls[0].window;
+    const int threads = nanorts::whole_act::threads_for(size.capacity);
+    const int64_t shared = shared_bytes(size.cells, size.capacity);
+    static nanorts::whole_act::SharedOptIn opt_in;
+    Groups<Slot, Cell> table{};
+
+    for (size_t chunk = 0; chunk < order.size(); chunk += kGroupsPerLaunch) {
+        int64_t blocks = 0;
+
+        for (int group = 0; group < kGroupsPerLaunch; ++group) {
+            if (chunk + group >= order.size()) {
+                table.first_block[group] = UINT32_MAX;
+                continue;
+            }
+
+            const int64_t index = order[chunk + group];
+            const Call& call = calls[static_cast<size_t>(index)];
+            nanorts::whole_act::Operands operands(target, args, call.lanes, index * kReadOperands);
+
+            if (auto e = bind_inputs(operands, size, window, table.in[group]); e.failure()) {
+                return e;
+            }
+
+            if (group == 0) {
+                if (auto e = opt_in.allow(operands, nanorts::kernel(act_groups_kernel<Slot, Cell, Bound>), shared); e.failure()) {
+                    return e;
+                }
+            }
+
+            table.commands[group] = call.commands;
+            table.units[group] = static_cast<int32_t>(units[static_cast<size_t>(index)]);
+            table.first_block[group] = static_cast<uint32_t>(blocks);
+            blocks += call.lanes;
+
+            if (blocks > INT32_MAX) {
+                return ffi::Error::InvalidArgument(std::string(target) + ": one launch holds at most 2^31 - 1 lanes");
+            }
+        }
+
+        act_groups_kernel<Slot, Cell, Bound><<<static_cast<unsigned>(blocks), threads, static_cast<size_t>(shared), stream>>>(table, size, window);
+
+        if (ffi::Error error = nanorts::launched(); error.failure()) {
+            return error;
+        }
+    }
+
+    return ffi::Error::Success();
+}
+
+ffi::Error ActGroups(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets results, ffi::Dictionary attributes) {
+    constexpr std::string_view kTarget = "nanorts_random_act_groups";
+    auto build_id = attributes.get<std::string_view>("build_id");
+
+    if (build_id.has_error()) {
+        return build_id.error();
+    }
+
+    if (ffi::Error error = nanorts::check_build_id(*build_id); error.failure()) {
+        return error;
+    }
+
+    auto counted = attributes.get<int64_t>("groups");
+
+    if (counted.has_error()) {
+        return counted.error();
+    }
+
+    const int64_t groups = *counted;
+
+    if (groups < 1 || static_cast<int64_t>(args.size()) != groups * kReadOperands || static_cast<int64_t>(results.size()) != groups) {
+        return ffi::Error::InvalidArgument(
+            "nanorts_random_act_groups takes, per group, the State leaves, the unit table, "
+            "the player, the Legality words, the key, the log weights and the attack offsets, with "
+            "its act's units as the attribute units_<group>, and returns the Commands");
+    }
+
+    std::vector<Call> calls(static_cast<size_t>(groups));
+    std::vector<int64_t> units(static_cast<size_t>(groups));
+    std::vector<int64_t> order;
+
+    for (int64_t group = 0; group < groups; ++group) {
+        auto acting = attributes.get<int64_t>("units_" + std::to_string(group));
+
+        if (acting.has_error()) {
+            return acting.error();
+        }
+
+        Call& call = calls[static_cast<size_t>(group)];
+
+        if (auto e = bind_call(kTarget, args, results, group, *acting, call); e.failure()) {
+            return e;
+        }
+
+        if (!same_extents(call, calls[0])) {
+            return ffi::Error::InvalidArgument("nanorts_random_act_groups: the groups' Buckets disagree");
+        }
+
+        units[static_cast<size_t>(group)] = *acting;
+
+        if (call.lanes > 0) {
+            order.push_back(group);
+        }
+    }
+
+    if (order.empty()) {
+        return ffi::Error::Success();
+    }
+
+    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) { return units[static_cast<size_t>(a)] == kEveryUnit && units[static_cast<size_t>(b)] != kEveryUnit; });
+    return nanorts::whole_act::with_instance<nanorts::whole_act::kBigMaxThreads>(calls[0].slot, calls[0].cell, calls[0].size.capacity, [&](auto slot_type, auto cell_type, auto bound) {
+        return launch_groups<decltype(slot_type), decltype(cell_type), decltype(bound)::value>(stream, kTarget, args, calls, units, order);
+    });
+}
+
+const nanorts::Kernels nanorts_random_act_kernels("nanorts_random_act", nanorts::whole_act::instances<nanorts::whole_act::kBigMaxThreads>([](auto slot, auto cell, auto bound) { return nanorts::kernel(act_kernel<decltype(slot), decltype(cell), decltype(bound)::value>); }));
+
+const nanorts::Kernels nanorts_random_act_groups_kernels("nanorts_random_act_groups", nanorts::whole_act::instances<nanorts::whole_act::kBigMaxThreads>([](auto slot, auto cell, auto bound) { return nanorts::kernel(act_groups_kernel<decltype(slot), decltype(cell), decltype(bound)::value>); }));
+
+constexpr int kTableThreads = 256;
+
+static_assert(draw::kMantissas % kTableThreads == 0, "the table's blocks cover every mantissa");
+
+__global__ void __launch_bounds__(kTableThreads) gumbel_table_kernel(float* table) {
+    const uint32_t mantissa = blockIdx.x * kTableThreads + threadIdx.x;
+    table[mantissa] = draw::gumbel_of(draw::uniform_of_mantissa(mantissa));
+}
+
+ffi::Error GumbelTable(cudaStream_t stream, ffi::Result<ffi::AnyBuffer> table, std::string_view build_id) {
+    if (ffi::Error error = nanorts::check_build_id(build_id); error.failure()) {
+        return error;
+    }
+
+    const auto values = table->dimensions();
+
+    if (table->element_type() != ffi::F32 || values.size() != 2 || values[0] != 1 || values[1] != draw::kMantissas) {
+        return ffi::Error::InvalidArgument(
+            "nanorts_gumbel_table returns one `[1, 2^23]` float32 row, the Gumbel value "
+            "of each uniform mantissa");
+    }
+
+    gumbel_table_kernel<<<draw::kMantissas / kTableThreads, kTableThreads, 0, stream>>>(static_cast<float*>(table->untyped_data()));
+    return nanorts::launched();
+}
+
+const nanorts::Kernels nanorts_gumbel_table_kernels("nanorts_gumbel_table", {nanorts::kernel(gumbel_table_kernel)});
 
 }
 
@@ -712,3 +920,16 @@ NANORTS_HANDLER(nanorts_random_act, Act,
                     .RemainingRets()
                     .Attr<std::string_view>("build_id")
                     .Attr<int64_t>("units"));
+
+NANORTS_HANDLER(nanorts_random_act_groups, ActGroups,
+                ffi::Ffi::Bind()
+                    .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                    .RemainingArgs()
+                    .RemainingRets()
+                    .Attrs());
+
+NANORTS_HANDLER(nanorts_gumbel_table, GumbelTable,
+                ffi::Ffi::Bind()
+                    .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                    .Ret<ffi::AnyBuffer>()
+                    .Attr<std::string_view>("build_id"));

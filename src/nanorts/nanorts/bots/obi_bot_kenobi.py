@@ -10,7 +10,7 @@ from jax import Array, lax
 
 from nanorts import kernels
 from nanorts.nanorts import core
-from nanorts.nanorts.bots import whole_act
+from nanorts.nanorts.bots import seat, whole_act
 from nanorts.nanorts.bots.bot import Bot
 from nanorts.nanorts.model import (
     ABSENT,
@@ -68,9 +68,9 @@ _DIRECTIONAL_KINDS: Final[tuple[int, ...]] = (
 
 _TARGET: Final[str] = "nanorts_obi_act"
 
-_BYTES_PER_CELL: Final[int] = 8
+_BYTES_PER_CELL: Final[int] = 6
 
-_BYTES_PER_BOARD_WORD: Final[int] = 68
+_BYTES_PER_BOARD_WORD: Final[int] = 72
 
 _BOARD_WORD_BITS: Final[int] = 32
 
@@ -81,6 +81,14 @@ _BYTES_PER_CANDIDATE: Final[int] = 11
 _BYTES_PER_TYPE: Final[int] = 4
 
 _BYTES_PER_SLOT: Final[int] = 31
+
+_CELL_FACTS_SHARED_BYTES: Final[int] = 48 * 1024
+
+_MAX_CELLS: Final[int] = 2**15 - 2
+
+_SLOT_FACTS_BYTES_PER_BOARD_WORD: Final[int] = 56
+
+_SLOT_FACTS_BYTES_PER_SLOT: Final[int] = 55
 
 
 class Jobs(NamedTuple):
@@ -836,15 +844,35 @@ def _program(key: Array, jobs: Jobs, state: State, game: GameConfig, player: Arr
     return jobs, _commands(walked.chosen, reading.units.cell, player, game)
 
 
-def _fits(bucket: BucketSpec) -> bool:
-    return whole_act.fits(
-        bucket,
-        bytes_per_cell=_BYTES_PER_CELL,
-        lane_bytes=_LANE_BYTES
-        + _BYTES_PER_BOARD_WORD * -(-bucket.cell_count // _BOARD_WORD_BITS)
+def _lane_bytes(bucket: BucketSpec, bytes_per_board_word: int) -> int:
+    return (
+        _LANE_BYTES
+        + bytes_per_board_word * -(-bucket.cell_count // _BOARD_WORD_BITS)
         + _BYTES_PER_CANDIDATE * len(_candidates(bucket).kind)
-        + _BYTES_PER_TYPE * bucket.unit_type_capacity,
-        bytes_per_slot=_BYTES_PER_SLOT,
+        + _BYTES_PER_TYPE * bucket.unit_type_capacity
+    )
+
+
+def _fits(bucket: BucketSpec) -> bool:
+    cell_facts = (
+        _BYTES_PER_CELL * bucket.cell_count
+        + _lane_bytes(bucket, _BYTES_PER_BOARD_WORD)
+        + _BYTES_PER_SLOT * bucket.per_player_capacity
+    )
+    if cell_facts <= _CELL_FACTS_SHARED_BYTES:
+        return whole_act.fits(
+            bucket,
+            bytes_per_cell=_BYTES_PER_CELL,
+            lane_bytes=_lane_bytes(bucket, _BYTES_PER_BOARD_WORD),
+            bytes_per_slot=_BYTES_PER_SLOT,
+            max_threads=whole_act.BIG_MAX_THREADS,
+        )
+    return bucket.cell_count <= _MAX_CELLS and whole_act.fits(
+        bucket,
+        bytes_per_cell=0,
+        lane_bytes=_lane_bytes(bucket, _SLOT_FACTS_BYTES_PER_BOARD_WORD),
+        bytes_per_slot=_SLOT_FACTS_BYTES_PER_SLOT,
+        max_threads=whole_act.BIG_MAX_THREADS,
     )
 
 
@@ -863,18 +891,24 @@ def _kernel(key: Array, jobs: Jobs, state: State, game: GameConfig, player: Arra
 def _operands(key: Array, state: State, game: GameConfig) -> list[Array]:
     return [
         state.pending_none_duration,
-        whole_act.legality_words(_legality(state, game)),
+        whole_act.legality_operand(state, game),
         jax.random.key_data(key),
         jnp.asarray(attack_offsets(game.bucket)),
     ]
 
 
+def _served(key: Array, game: GameConfig) -> bool:
+    return kernels.selected() and _fits(game.bucket) and whole_act.draws_valid(key)
+
+
 def _act(key: Array, jobs: Jobs, state: State, game: GameConfig, player: Array | int) -> tuple[Jobs, Commands]:
-    if not (kernels.selected() and _fits(game.bucket) and whole_act.draws_valid(key)):
+    if not _served(key, game):
         return _program(key, jobs, state, game, player)
     return kernels.dispatch(
         key, jobs, state, game, player, kernel=_kernel, program=_program
     )
 
 
-obiBotKenobi: Final[Bot[Jobs]] = Bot(name="obiBotKenobi", init=_init, act=_act)
+obiBotKenobi: Final[Bot[Jobs]] = Bot(
+    name="obiBotKenobi", init=_init, act=seat.reads_legality(_act, _served)
+)

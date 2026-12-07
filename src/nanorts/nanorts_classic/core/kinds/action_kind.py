@@ -42,7 +42,13 @@ class Request:
 
     @functools.cached_property
     def neighbour(self) -> board.Neighbour:
-        return board.neighbour(self.state, self.cell, self.direction, self.game)
+        return board.neighbour(
+            self.state,
+            self.cell,
+            self.direction,
+            self.game,
+            board.occupants_on_board(self.state, self.game),
+        )
 
 
 IsValid = Callable[[Request], Array | np.ndarray | bool]
@@ -112,6 +118,7 @@ class Member:
     alive: Array
     destination: Array
     neighbour: board.Neighbour
+    occupants: board.Occupants
 
     def performs(self, code: int) -> Array:
         return self.in_batch & (self.retained.kind == code)
@@ -127,3 +134,4 @@ class ActionKind:
     payload: frozenset[str]
     legality: Callable[[LegalityGrid], tuple[Array, dict[str, Array]]]
     complete: Callable[[Member], Effect]
+    creates_unit: bool

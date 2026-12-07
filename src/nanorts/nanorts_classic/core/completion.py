@@ -4,11 +4,11 @@ import dataclasses
 import functools
 import operator
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Final
 
 import jax
 import jax.numpy as jnp
-from jax import Array
+from jax import Array, lax
 
 from nanorts.nanorts_classic.core import board, kinds, pending, residue, units
 from nanorts.nanorts_classic.core.effect import (
@@ -22,6 +22,7 @@ from nanorts.nanorts_classic.model import (
     ABSENT,
     KIND_NONE,
     PLAYER_COUNT,
+    BucketSpec,
     GameConfig,
     State,
     StepEvents,
@@ -32,19 +33,88 @@ _RECORD_FIELDS_WRITTEN_FOR_EVERY_RECORD = frozenset(
     {"valid", "actor_birth", "actor_owner", "actor_unit_type"}
 )
 
+_CELLS_PER_SLOT_TO_READ_OCCUPANTS_FROM_CELLS: Final = 32
 
-def apply(state: State, completed: Array, events: StepEvents, game: GameConfig) -> tuple[State, StepEvents]:
+
+def apply(state: State, completed: Array, events: StepEvents, pending_ranking: Array, game: GameConfig) -> tuple[State, StepEvents]:
     retained_actors = _retained_actors(state)
     acting = completed & (state.pending_kind != KIND_NONE)
-    member_order, member_count = pending.batch_order(state, acting, game)
+    member_order, member_count = _batch_order(state, acting, pending_ranking, game)
     state = pending.clear(state, completed, game)
+    from_cells = reads_occupants_from_cells(game.bucket)
 
     def take_turn(position: Array, carry: tuple[State, StepEvents]) -> tuple[State, StepEvents]:
         return _take_turn(
-            carry, completed, retained_actors, member_order[position], game
+            carry, completed, retained_actors, member_order[position], game, from_cells
         )
 
-    return residue.visit_in_order(member_count, take_turn, (state, events))
+    if not from_cells:
+        return residue.visit_in_order(member_count, take_turn, (state, events))
+    without_entity_at = dataclasses.replace(
+        state, entity_at=jnp.full((1, 1), ABSENT, state.entity_at.dtype)
+    )
+    acted, events = residue.visit_in_order(
+        member_count, take_turn, (without_entity_at, events)
+    )
+    acted = dataclasses.replace(acted, entity_at=_entity_at_from_cells(acted, game))
+    return acted, events
+
+
+def reads_occupants_from_cells(bucket: BucketSpec) -> bool:
+    return (
+        bucket.cell_count
+        >= _CELLS_PER_SLOT_TO_READ_OCCUPANTS_FROM_CELLS * bucket.entity_capacity
+    )
+
+
+def _entity_at_from_cells(state: State, game: GameConfig) -> Array:
+    bucket = game.bucket
+    cells = bucket.cell_count
+    slots = jnp.arange(bucket.entity_capacity, dtype=jnp.int32)
+    dtype = state.entity_at.dtype
+    return (
+        jnp.full((cells,), ABSENT, dtype)
+        .at[jnp.where(state.active, state.cell, cells + slots)]
+        .set(
+            board.occupant_of_slot(slots, bucket).astype(dtype),
+            mode="drop",
+            unique_indices=True,
+        )
+        .reshape(bucket.height, bucket.width)
+    )
+
+
+def _batch_order(state: State, acting: Array, pending_ranking: Array, game: GameConfig) -> tuple[Array, Array]:
+    def sorted_by_pending_order(state: State, acting: Array, pending_ranking: Array) -> tuple[Array, Array]:
+        return pending.batch_order(state, acting, game)
+
+    def compacted_from_ranking(state: State, acting: Array, pending_ranking: Array) -> tuple[Array, Array]:
+        return _acting_in_ranking_order(acting, pending_ranking, game)
+
+    return lax.platform_dependent(
+        state,
+        acting,
+        pending_ranking,
+        cpu=compacted_from_ranking,
+        default=sorted_by_pending_order,
+    )
+
+
+def _acting_in_ranking_order(acting: Array, pending_ranking: Array, game: GameConfig) -> tuple[Array, Array]:
+    owned_ranking = pending_ranking[game.bucket.neutral_capacity :]
+    acting_in_rank = acting[owned_ranking].astype(jnp.int32)
+    owned_count = owned_ranking.shape[0]
+    member_position = jnp.where(
+        acting_in_rank != 0,
+        jnp.cumsum(acting_in_rank) - 1,
+        owned_count + jnp.arange(owned_count, dtype=jnp.int32),
+    )
+    member_order = (
+        jnp.zeros_like(owned_ranking)
+        .at[member_position]
+        .set(owned_ranking, mode="drop", unique_indices=True)
+    )
+    return member_order, jnp.sum(acting_in_rank)
 
 
 def _retained_actors(state: State) -> kinds.RetainedActor:
@@ -61,15 +131,18 @@ def _retained_actors(state: State) -> kinds.RetainedActor:
     )
 
 
-def _take_turn(carry: tuple[State, StepEvents], completed: Array, retained_actors: kinds.RetainedActor, slot: Array, game: GameConfig) -> tuple[State, StepEvents]:
+def _take_turn(carry: tuple[State, StepEvents], completed: Array, retained_actors: kinds.RetainedActor, slot: Array, game: GameConfig, from_cells: bool) -> tuple[State, StepEvents]:
     state, events = carry
-    member = _member_at(state, completed, retained_actors, slot, game)
+    member = _member_at(state, completed, retained_actors, slot, game, from_cells)
     effects = [kind.complete(member) for kind in kinds.KINDS]
     removal = _the_one_removal(effects)
+    writes = [write for effect in effects for write in effect.writes]
     acted = _apply_writes(
         state,
-        [
-            *(write for effect in effects for write in effect.writes),
+        [write for write in writes if write.field != "entity_at"]
+        if from_cells
+        else [
+            *writes,
             Write("entity_at", state.cell[removal.slot], removal.when, ABSENT),
         ],
     )
@@ -85,9 +158,14 @@ def _take_turn(carry: tuple[State, StepEvents], completed: Array, retained_actor
     return units.remove(acted, removed, game), events
 
 
-def _member_at(state: State, completed: Array, retained_actors: kinds.RetainedActor, slot: Array, game: GameConfig) -> kinds.Member:
+def _member_at(state: State, completed: Array, retained_actors: kinds.RetainedActor, slot: Array, game: GameConfig, from_cells: bool) -> kinds.Member:
     retained: kinds.RetainedActor = jax.tree.map(
         lambda leaf: leaf[slot].astype(jnp.int32), retained_actors
+    )
+    occupants = (
+        board.occupants_by_cell(state)
+        if from_cells
+        else board.occupants_on_board(state, game)
     )
     return kinds.Member(
         state=state,
@@ -100,7 +178,10 @@ def _member_at(state: State, completed: Array, retained_actors: kinds.RetainedAc
         player=jnp.clip(retained.owner, 0, PLAYER_COUNT - 1),
         alive=state.active[slot] & (state.birth[slot] == retained.birth),
         destination=board.reserved_position(retained.cell, retained.direction, game),
-        neighbour=board.neighbour(state, retained.cell, retained.direction, game),
+        neighbour=board.neighbour(
+            state, retained.cell, retained.direction, game, occupants
+        ),
+        occupants=occupants,
     )
 
 

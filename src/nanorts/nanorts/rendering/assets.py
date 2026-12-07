@@ -8,7 +8,7 @@ import imageio.v3 as iio
 import jax.numpy as jnp
 import numpy as np
 
-from nanorts.nanorts.model import TYPE_NAMES, BucketSpec
+from nanorts.nanorts.model import TABLES, BucketSpec
 from nanorts.nanorts.rendering.raster import (
     BAND_COLUMN,
     BAND_ROWS,
@@ -34,8 +34,6 @@ _TERRAIN_NAMES: Final[tuple[str, ...]] = ("floor", "wall")
 
 _OWNER_NAMES: Final[tuple[str, ...]] = ("neutral", "player0", "player1")
 
-_TYPE_STEMS: Final[tuple[str, ...]] = tuple(name.lower() for name in TYPE_NAMES)
-
 _AURA_COLOURS: Final[tuple[tuple[int, int, int], ...]] = (
     (0xAD, 0xBB, 0xC7),
     (0x0C, 0x7B, 0xDC),
@@ -43,23 +41,28 @@ _AURA_COLOURS: Final[tuple[tuple[int, int, int], ...]] = (
 )
 
 
-def _sprite_names() -> tuple[str, ...]:
+def _type_stems(bucket: BucketSpec) -> tuple[str, ...]:
+    return tuple(unit.name.lower() for unit in TABLES[bucket.utt_identity])
+
+
+def _sprite_names(stems: tuple[str, ...]) -> tuple[str, ...]:
     return _TERRAIN_NAMES + tuple(
-        f"{owner}-{name}" for owner in _OWNER_NAMES for name in _TYPE_STEMS
+        f"{owner}-{name}" for owner in _OWNER_NAMES for name in stems
     )
 
 
 def prepare_assets(bucket: BucketSpec, cell_pixels: int = SPRITE_PIXELS, tiles: Mapping[str, np.ndarray] | None = None) -> RenderAssets:
     _check_cell_pixels(cell_pixels)
-    types = len(_TYPE_STEMS)
+    stems = _type_stems(bucket)
+    types = len(stems)
     _check_unit_type_capacity(bucket, types)
-    names = _sprite_names()
+    names = _sprite_names(stems)
     supplied = _decode(_ART_DIRECTORY, names) if tiles is None else dict(tiles)
     _check_names_every_tile_class(supplied, names, types)
     checked = {name: _sprite(supplied, name) for name in names}
     _check_terrain_opaque(checked)
-    table = _composite(checked, types, cell_pixels)
-    _check_distinct(table, types)
+    table = _composite(checked, stems, cell_pixels)
+    _check_distinct(table, stems)
     return RenderAssets(
         tiles=jnp.asarray(table),
         cell_pixels=cell_pixels,
@@ -79,15 +82,15 @@ def _check_unit_type_capacity(bucket: BucketSpec, types: int) -> None:
     if bucket.unit_type_capacity != types:
         raise RenderError(
             f"BucketSpec.unit_type_capacity is {bucket.unit_type_capacity}, "
-            f"and an Asset set draws the {types} types the supported unit "
-            "type table holds"
+            f"and the Tile set draws the {types} types its unit type table "
+            f"{bucket.utt_identity.value} holds"
         )
 
 
 def _check_names_every_tile_class(supplied: Mapping[str, np.ndarray], names: tuple[str, ...], types: int) -> None:
     if set(supplied) != set(names):
         raise RenderError(
-            "the Asset set does not name the Tile classes a Bucket of "
+            "the Tile set does not name the Tile classes a Bucket of "
             f"{types} unit types has: it is missing "
             f"{sorted(set(names) - set(supplied))} and holds an unused "
             f"{sorted(set(supplied) - set(names))}"
@@ -130,7 +133,8 @@ def _ring(cell_pixels: int) -> np.ndarray:
     return mask
 
 
-def _composite(sprites: Mapping[str, np.ndarray], unit_type_capacity: int, cell_pixels: int) -> np.ndarray:
+def _composite(sprites: Mapping[str, np.ndarray], stems: tuple[str, ...], cell_pixels: int) -> np.ndarray:
+    unit_type_capacity = len(stems)
     border = _ring(cell_pixels)
     table = np.zeros(
         (tile_count(unit_type_capacity), cell_pixels, cell_pixels, 3), np.uint8
@@ -140,7 +144,7 @@ def _composite(sprites: Mapping[str, np.ndarray], unit_type_capacity: int, cell_
         for bucketed_owner in range(OWNER_COUNT):
             for unit_type in range(unit_type_capacity):
                 art = _upscaled(
-                    sprites[f"{_OWNER_NAMES[bucketed_owner]}-{_TYPE_STEMS[unit_type]}"],
+                    sprites[f"{_OWNER_NAMES[bucketed_owner]}-{stems[unit_type]}"],
                     cell_pixels,
                 )
                 tile = ground.copy()
@@ -155,12 +159,13 @@ def _composite(sprites: Mapping[str, np.ndarray], unit_type_capacity: int, cell_
     return table
 
 
-def _check_distinct(table: np.ndarray, unit_type_capacity: int) -> None:
+def _check_distinct(table: np.ndarray, stems: tuple[str, ...]) -> None:
+    unit_type_capacity = len(stems)
     drawn: dict[bytes, str] = {}
     outside: dict[bytes, str] = {}
     rows, columns = _band_region(table.shape[1])
     for index, tile in enumerate(table):
-        name = _class_name(index, unit_type_capacity)
+        name = _class_name(index, stems)
         _refuse_duplicate(drawn, tile.tobytes(), name, "composite")
         occupant = index % occupant_states(unit_type_capacity)
         if occupant == EMPTY_OCCUPANT:
@@ -188,9 +193,9 @@ def _refuse_duplicate(seen: dict[bytes, str], picture: bytes, name: str, verb: s
     seen[picture] = name
 
 
-def _class_name(index: int, unit_type_capacity: int) -> str:
-    terrain, occupant = divmod(index, occupant_states(unit_type_capacity))
+def _class_name(index: int, stems: tuple[str, ...]) -> str:
+    terrain, occupant = divmod(index, occupant_states(len(stems)))
     if occupant == 0:
         return f"{_TERRAIN_NAMES[terrain]} + empty"
-    owner, unit_type = divmod(occupant - 1, unit_type_capacity)
-    return f"{_TERRAIN_NAMES[terrain]} + {_OWNER_NAMES[owner]} {_TYPE_STEMS[unit_type]}"
+    owner, unit_type = divmod(occupant - 1, len(stems))
+    return f"{_TERRAIN_NAMES[terrain]} + {_OWNER_NAMES[owner]} {stems[unit_type]}"

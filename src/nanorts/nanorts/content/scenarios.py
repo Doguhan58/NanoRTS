@@ -26,6 +26,20 @@ CAPACITY_PROFILES: Final[Mapping[str, int]] = MappingProxyType(
     {"basesWorkers8x8": 52, "basesWorkers16x16": 70}
 )
 
+_BARRICADE_SIEGE_PROFILES: Final[Mapping[str, int]] = MappingProxyType(
+    {"basesWorkers16x16": 80}
+)
+
+_PROFILES_BY_TABLE: Final[Mapping[UnitTypeTableVersion, Mapping[str, int]]] = (
+    MappingProxyType(
+        {
+            UnitTypeTableVersion.ORIGINAL: CAPACITY_PROFILES,
+            UnitTypeTableVersion.ORIGINAL_FINETUNED: CAPACITY_PROFILES,
+            UnitTypeTableVersion.BARRICADE_SIEGE: _BARRICADE_SIEGE_PROFILES,
+        }
+    )
+)
+
 
 def map_name_to_scenario(name: str, *, utt: UnitTypeTableVersion = UnitTypeTableVersion.ORIGINAL_FINETUNED, conflict_strategy: ConflictStrategy = ConflictStrategy.CANCEL_BOTH, max_cycles: int = 5000, capacity_profile: bool = True) -> GameConfig:
     path = _shipped_path(name, "map_name_to_scenario")
@@ -35,7 +49,7 @@ def map_name_to_scenario(name: str, *, utt: UnitTypeTableVersion = UnitTypeTable
         conflict_strategy=conflict_strategy,
         max_cycles=max_cycles,
     )
-    profile = CAPACITY_PROFILES.get(name)
+    profile = _PROFILES_BY_TABLE[utt].get(name)
     if profile is None or not capacity_profile or profile >= game.bucket.per_player_capacity:
         return game
     return load_game(

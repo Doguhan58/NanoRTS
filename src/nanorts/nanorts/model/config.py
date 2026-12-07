@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Self, overload
+import math
+from typing import Final, Self, overload
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +14,8 @@ from nanorts.nanorts.model.errors import ModelError
 from nanorts.nanorts.model.leaf import FIELD, SCALAR, leaf, nested, static
 from nanorts.nanorts.model.state import State
 from nanorts.nanorts.model.unit_types import UnitType, content_hash, host_arrays
+
+_SIGHT_RADIUS_LIMIT: Final = math.isqrt(np.iinfo(np.int32).max)
 
 
 class _Column:
@@ -86,6 +89,22 @@ class GameConfig:
 
     unit_produces = _Column()
 
+    unit_attack_pattern = _Column()
+
+    unit_splashes = _Column()
+
+    unit_damage_against = _Column()
+
+    unit_keeps_player_alive = _Column()
+
+    unit_attackable_by_owner = _Column()
+
+    unit_build_radius = _Column()
+
+    unit_built_near = _Column()
+
+    unit_not_next_to_enemy = _Column()
+
     def check_values(self) -> None:
         self._check_horizon()
         self._check_unit_type_table()
@@ -120,3 +139,10 @@ class GameConfig:
                 f"GameConfig.unit_types hashes to {digest}, not the Bucket's "
                 f"utt_content_hash {self.bucket.utt_content_hash}"
             )
+        for unit in table:
+            if abs(unit.sight_radius) > _SIGHT_RADIUS_LIMIT:
+                raise ModelError(
+                    f"GameConfig.unit_types gives {unit.name} sight_radius "
+                    f"{unit.sight_radius}, expected at most {_SIGHT_RADIUS_LIMIT} "
+                    "in magnitude"
+                )

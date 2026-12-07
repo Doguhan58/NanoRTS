@@ -45,6 +45,7 @@ DIRECTION_OFFSETS: Final[tuple[tuple[int, int], ...]] = (
 class UnitTypeTableVersion(enum.StrEnum):
     ORIGINAL = "VERSION_ORIGINAL"
     ORIGINAL_FINETUNED = "VERSION_ORIGINAL_FINETUNED"
+    BARRICADE_SIEGE = "VERSION_BARRICADE_SIEGE"
 
 
 class ConflictStrategy(enum.StrEnum):

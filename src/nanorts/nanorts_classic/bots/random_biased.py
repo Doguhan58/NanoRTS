@@ -11,7 +11,7 @@ from jax import Array, lax
 
 from nanorts import kernels
 from nanorts.nanorts_classic import core
-from nanorts.nanorts_classic.bots import whole_act
+from nanorts.nanorts_classic.bots import seat, whole_act
 from nanorts.nanorts_classic.bots.bot import Bot
 from nanorts.nanorts_classic.model import (
     ABSENT,
@@ -42,12 +42,16 @@ _LAST_IN_UNIT_ORDER: Final[int] = jnp.iinfo(jnp.int32).max
 
 _TARGET: Final[str] = "nanorts_classic_random_act"
 
+_GROUPS_TARGET: Final[str] = "nanorts_classic_random_act_groups"
+
 _EVERY_UNIT: Final[int] = 0
 _ONE_UNIT: Final[int] = 1
 
+_ONE_UNIT_MAX_THREADS: Final[int] = 256
+
 _BYTES_PER_CELL: Final[int] = 1
 
-_LANE_BYTES: Final[int] = 32
+_LANE_BYTES: Final[int] = 160
 
 _BYTES_PER_SLOT: Final[int] = 13
 
@@ -297,6 +301,7 @@ def _commands(issued: Array, kept: Array, choice: _Choice, request_order: Array,
 
 def _init(game: GameConfig) -> tuple[()]:
     del game
+    whole_act.prove_float_draws()
     return ()
 
 
@@ -352,31 +357,46 @@ _Act = Callable[
 ]
 
 
-def _fits(bucket: BucketSpec) -> bool:
+def _fits(bucket: BucketSpec, max_threads: int) -> bool:
     return whole_act.fits(
         bucket,
         bytes_per_cell=_BYTES_PER_CELL,
         lane_bytes=_LANE_BYTES,
         bytes_per_slot=_BYTES_PER_SLOT,
+        max_threads=max_threads,
     )
 
 
-def _whole_act(units: int, program: _Act) -> _Act:
+def _whole_act(units: int, program: _Act, *, max_threads: int) -> _Act:
     kernel = _kernel(units)
 
-    def act(key: Array, carry: tuple[()], state: State, game: GameConfig, player: Array | int) -> tuple[tuple[()], Commands]:
-        if not (
+    def serves(key: Array, game: GameConfig) -> bool:
+        return (
             kernels.selected()
-            and _fits(game.bucket)
+            and _fits(game.bucket, max_threads)
             and whole_act.draws_valid(key)
             and whole_act.float_draws_served()
-        ):
+        )
+
+    def act(key: Array, carry: tuple[()], state: State, game: GameConfig, player: Array | int) -> tuple[tuple[()], Commands]:
+        if not serves(key, game):
             return program(key, carry, state, game, player)
         return kernels.dispatch(
             key, carry, state, game, player, kernel=kernel, program=program
         )
 
-    return act
+    return seat.reads_legality(
+        whole_act.grouped(
+            act,
+            whole_act.Grouping(
+                target=_GROUPS_TARGET,
+                attributes={"units": units},
+                serves=serves,
+                operands=_group_operands,
+            ),
+        ),
+        serves,
+    )
 
 
 @functools.cache
@@ -397,19 +417,32 @@ def _kernel(units: int) -> _Act:
 
 def _operands(key: Array, state: State, game: GameConfig) -> list[Array]:
     return [
-        whole_act.legality_words(_legality(state, game)),
+        whole_act.legality_operand(state, game),
         jax.random.key_data(key),
         _log_weight(game),
         jnp.asarray(attack_offsets(game.bucket)),
     ]
 
 
+def _group_operands(keys: Array, state: State, game: GameConfig) -> list[Array]:
+    return [
+        jax.vmap(lambda lane: whole_act.legality_operand(lane, game))(state),
+        jax.random.key_data(keys),
+        _log_weight(game)[None],
+        jnp.asarray(attack_offsets(game.bucket))[None],
+    ]
+
+
 randomBiasedAI: Final[Bot[tuple[()]]] = Bot(
     name="randomBiasedAI",
     init=_init,
-    act=_whole_act(_EVERY_UNIT, _act_on_every_unit),
+    act=_whole_act(
+        _EVERY_UNIT, _act_on_every_unit, max_threads=whole_act.BIG_MAX_THREADS
+    ),
 )
 
 randomAI: Final[Bot[tuple[()]]] = Bot(
-    name="randomAI", init=_init, act=_whole_act(_ONE_UNIT, _act_on_one_unit)
+    name="randomAI",
+    init=_init,
+    act=_whole_act(_ONE_UNIT, _act_on_one_unit, max_threads=_ONE_UNIT_MAX_THREADS),
 )

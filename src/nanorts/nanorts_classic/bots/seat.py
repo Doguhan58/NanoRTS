@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from collections.abc import Callable
 from typing import Any, Final
 
 import jax
@@ -15,14 +16,37 @@ from nanorts.nanorts_classic import core
 from nanorts.nanorts_classic.adapters import (
     EnvironmentState,
     episode_root,
+    factors,
     jaxmarl,
-    select,
 )
+from nanorts.nanorts_classic.adapters.jaxmarl.actions import legality_actions
+from nanorts.nanorts_classic.adapters.jaxmarl.env import (
+    DRAWN_SEAT,
+    GroupTail,
+    TailStep,
+    reset_request,
+    responded_with,
+    tail_ending,
+    tail_request,
+    tail_steps,
+)
+from nanorts.nanorts_classic.adapters.lifecycle import (
+    ResetRows,
+    carry_request,
+    carry_with,
+    needs_reset,
+    reset_carry_where,
+    tail_carry,
+    with_carry_rows,
+)
+from nanorts.nanorts_classic.bots import whole_act
 from nanorts.nanorts_classic.bots.bot import Bot, turn_key
 from nanorts.nanorts_classic.model import (
     PLAYER_COUNT,
+    BucketSpec,
     Commands,
     GameConfig,
+    Legality,
     ModelError,
     State,
     StepResult,
@@ -35,6 +59,8 @@ LEARNER: Final[str] = "learner"
 SEAT_RULES: Final[tuple[str, ...]] = ("player_0", "player_1", "drawn")
 
 _SEAT_STREAM: Final[int] = 2**32 - 2
+
+_LEGALITY_READERS: dict[Callable[..., Any], Callable[[Array, GameConfig], bool]] = {}
 
 
 @jax.tree_util.register_dataclass
@@ -104,6 +130,19 @@ def step_seat[Carry](seat_state: SeatState[Carry], actions: Array, game: GameCon
 
 def _seat_request[Carry](seat_state: SeatState[Carry], actions: Array, game: GameConfig, *, bot: Bot[Carry], layout: jaxmarl.JaxMARLLayout, assets: Any, seat: str | int | Array) -> tuple[tuple[Array, State, Commands], Carry]:
     carry, commands = seat_commands(seat_state, game, bot=bot, seat=seat)
+    return _acted_request(
+        seat_state,
+        actions,
+        carry,
+        commands,
+        game,
+        layout=layout,
+        assets=assets,
+        seat=seat,
+    )
+
+
+def _acted_request[Carry](seat_state: SeatState[Carry], actions: Array, carry: Carry, commands: Commands, game: GameConfig, *, layout: jaxmarl.JaxMARLLayout, assets: Any, seat: str | int | Array) -> tuple[tuple[Array, State, Commands], Carry]:
     request = jaxmarl.request_against(
         seat_state.environment_state,
         _current(seat, seat_state.seat),
@@ -117,19 +156,69 @@ def _seat_request[Carry](seat_state: SeatState[Carry], actions: Array, game: Gam
 
 
 def _seat_response[Carry](seat_state: SeatState[Carry], carry: Carry, stepped: StepResult, game: GameConfig, *, bot: Bot[Carry], layout: jaxmarl.JaxMARLLayout, assets: Any, seat: str | int | Array) -> SeatStep[Carry]:
+    return _seat_step(
+        seat_state,
+        jaxmarl.respond(
+            seat_state.environment_state, stepped, game, layout=layout, assets=assets
+        ),
+        lambda restarts: reset_carry_where(restarts, bot.init, game, carry),
+        game,
+        layout=layout,
+        seat=seat,
+    )
+
+
+def _seat_response_with[Carry](seat_state: SeatState[Carry], carry: Carry, stepped: StepResult, written: list[Array], observed: Any, game: GameConfig, *, bot: Bot[Carry], layout: jaxmarl.JaxMARLLayout, assets: Any, seat: str | int | Array, core_rows: int) -> SeatStep[Carry]:
+    return _seat_step(
+        seat_state,
+        responded_with(
+            seat_state.environment_state,
+            stepped,
+            written[:core_rows],
+            observed,
+            game=game,
+            layout=layout,
+            assets=assets,
+        ),
+        lambda restarts: carry_with(
+            restarts, bot.init, game, carry, written[core_rows:]
+        ),
+        game,
+        layout=layout,
+        seat=seat,
+    )
+
+
+def _seat_reset_request[Carry](seat_states: SeatState[Carry], carry: Carry, stepped: StepResult, game: GameConfig, *, bot: Bot[Carry], layout: jaxmarl.JaxMARLLayout, assets: Any) -> tuple[ResetRows, Any] | None:
+    carry_rows = carry_request(bot.init, game, carry)
+    if carry_rows is None:
+        return None
+    requested = reset_request(
+        seat_states.environment_state, stepped, game, layout=layout, assets=assets
+    )
+    if requested is None:
+        return None
+    request, observed = requested
+    joined = with_carry_rows(request, carry_rows)
+    return None if joined is None else (joined, (observed, len(request.rows)))
+
+
+def _seat_step[Carry](seat_state: SeatState[Carry], result: jaxmarl.JaxMARLStep, reset_carry: Callable[[Array], Carry], game: GameConfig, *, layout: jaxmarl.JaxMARLLayout, seat: str | int | Array) -> SeatStep[Carry]:
     learner = _current(seat, seat_state.seat)
-    result = jaxmarl.respond(
-        seat_state.environment_state, stepped, game, layout=layout, assets=assets
+    restarts = (
+        needs_reset(seat_state.environment_state, game)
+        if layout.autoreset == "next_step"
+        else result.done
     )
     following = jnp.where(
-        result.done,
+        restarts,
         _episode_seat(seat, episode_root(result.environment_state)),
         seat_state.seat,
     )
     return SeatStep(
         seat_state=SeatState(
             environment_state=result.environment_state,
-            carry=select(result.done, bot.init(game), carry),
+            carry=reset_carry(restarts),
             seat=following,
         ),
         observation=_learners(result.observations, seat, following),
@@ -154,12 +243,61 @@ def _seat_response[Carry](seat_state: SeatState[Carry], carry: Carry, stepped: S
     )
 
 
+def _tail_seat_step[Carry](seat_state: SeatState[Carry], result: jaxmarl.JaxMARLStep, step: TailStep, carry: Carry, *, seat: str | int | Array) -> SeatStep[Carry]:
+    learner = _current(seat, seat_state.seat)
+    return SeatStep(
+        seat_state=SeatState(
+            environment_state=result.environment_state,
+            carry=carry,
+            seat=step.seat,
+        ),
+        observation=_learners(result.observations, seat, step.seat),
+        reward=step.reward,
+        reward_components=(
+            None
+            if result.reward_components is None
+            else result.reward_components[learner]
+        ),
+        terminated=result.terminated,
+        truncated=result.truncated,
+        done=result.done,
+        winner=result.winner,
+        telemetry=result.telemetry,
+        spawn_overflowed=result.spawn_overflowed,
+        final_observation=None,
+        final_valid=result.final_valid,
+    )
+
+
 def seat_commands[Carry](seat_state: SeatState[Carry], game: GameConfig, *, bot: Bot[Carry], seat: str | int | Array = "player_0") -> tuple[Carry, Commands]:
     environment_state = seat_state.environment_state
     learner = _current(seat, seat_state.seat)
     state = environment_state.core_state
     key = turn_key(episode_root(environment_state), state.time)
     return bot.act(key, seat_state.carry, state, game, 1 - learner)
+
+
+def _acting[Carry](seat_states: SeatState[Carry], game: GameConfig, *, bot: Bot[Carry], seat: str | int | Array) -> whole_act.Acting | None:
+    grouping = whole_act.grouping_of(bot.act)
+    if grouping is None:
+        return None
+    state = seat_states.environment_state.core_state
+    keys = jax.vmap(
+        lambda environment_state: turn_key(
+            episode_root(environment_state), environment_state.core_state.time
+        )
+    )(seat_states.environment_state)
+    if not grouping.serves(keys, game):
+        return None
+    return whole_act.Acting(
+        act=bot.act,
+        grouping=grouping,
+        keys=keys,
+        carry=seat_states.carry,
+        state=state,
+        game=game,
+        player=1 - _current(seat, seat_states.seat),
+    )
 
 
 def observe_seat(seat_state: SeatState[Any], game: GameConfig, *, layout: jaxmarl.JaxMARLLayout, assets: Any = None, seat: str | int | Array = "player_0") -> jaxmarl.Observation:
@@ -176,6 +314,30 @@ def legal_seat_actions(seat_state: SeatState[Any], game: GameConfig, *, layout: 
     return _learners(masks, seat, seat_state.seat)
 
 
+def _legality_seat_actions(seat_state: SeatState[Any], legality: Legality, *, layout: jaxmarl.JaxMARLLayout, seat: str | int | Array) -> Array:
+    return _learners(legality_actions(legality, layout=layout), seat, seat_state.seat)
+
+
+def reads_legality[Act: Callable[..., Any]](act: Act, served: Callable[[Array, GameConfig], bool]) -> Act:
+    _LEGALITY_READERS[act] = served
+    return act
+
+
+def _reads_words(bot: Bot[Any], keys: Array, game: GameConfig) -> bool:
+    served = _LEGALITY_READERS.get(bot.act)
+    return served is not None and not (
+        served(keys, game) and _mask_form_fits(game.bucket)
+    )
+
+
+def _mask_form_fits(bucket: BucketSpec) -> bool:
+    try:
+        factors.refuse_mask_form("whole_act.legality_operand", "packed", bucket)
+    except ModelError:
+        return False
+    return True
+
+
 def seat_slot_cells(seat_state: SeatState[Any], game: GameConfig, *, layout: jaxmarl.JaxMARLLayout, seat: str | int | Array = "player_0") -> Array:
     cells = jaxmarl.slot_cells(
         seat_state.environment_state.core_state, game, layout=layout
@@ -184,7 +346,7 @@ def seat_slot_cells(seat_state: SeatState[Any], game: GameConfig, *, layout: jax
 
 
 class SeatEnv(MultiAgentEnv):
-    def __init__(self, bot: Bot[Any], *, scenario: GameConfig, utt: UnitTypeTableVersion | None = None, seat: str = "player_0", surface: str = "symbolic", partial_observability: bool = False, final_observation: bool = True, feature_dtype: DTypeLike | None = None, reward_components: bool = False) -> None:
+    def __init__(self, bot: Bot[Any], *, scenario: GameConfig, utt: UnitTypeTableVersion | None = None, seat: str = "player_0", surface: str = "symbolic", partial_observability: bool = False, final_observation: bool = True, autoreset: str = "same_step", feature_dtype: DTypeLike | None = None, reward_components: bool = False) -> None:
         if seat not in SEAT_RULES:
             raise ModelError(
                 f"SeatEnv refuses seat={seat!r}: the accepted rules are "
@@ -198,6 +360,7 @@ class SeatEnv(MultiAgentEnv):
             surface=surface,
             partial_observability=partial_observability,
             final_observation=final_observation,
+            autoreset=autoreset,
             feature_dtype=feature_dtype,
             reward_components=reward_components,
         )
@@ -262,6 +425,21 @@ class SeatEnv(MultiAgentEnv):
             seat=self.seat,
         )
 
+    def _acting(self, states: SeatState[Any]) -> whole_act.Acting | None:
+        return _acting(states, self.game, bot=self.bot, seat=self.seat)
+
+    def _step_request_acted(self, state: SeatState[Any], actions: dict[str, Array], carry: Any, commands: Commands) -> tuple[tuple[Array, State, Commands], Any]:
+        return _acted_request(
+            state,
+            actions[LEARNER],
+            carry,
+            commands,
+            self.game,
+            layout=self.layout,
+            assets=self.assets,
+            seat=self.seat,
+        )
+
     def step_response(self, state: SeatState[Any], carry: Any, stepped: StepResult) -> tuple[dict[str, Any], SeatState[Any], dict[str, Array], dict[str, Array], dict[str, Any],]:
         return self._outputs(
             _seat_response(
@@ -275,6 +453,76 @@ class SeatEnv(MultiAgentEnv):
                 seat=self.seat,
             )
         )
+
+    def _reset_request(self, states: SeatState[Any], carry: Any, stepped: StepResult) -> tuple[ResetRows, Any] | None:
+        return _seat_reset_request(
+            states,
+            carry,
+            stepped,
+            self.game,
+            bot=self.bot,
+            layout=self.layout,
+            assets=self.assets,
+        )
+
+    def _step_response_with(self, states: SeatState[Any], carry: Any, stepped: StepResult, written: list[Array], kept: Any) -> tuple[dict[str, Any], SeatState[Any], dict[str, Array], dict[str, Array], dict[str, Any],]:
+        observed, core_rows = kept
+
+        def response(state: SeatState[Any], kept: Any, result: StepResult, rows: list[Array], seen: Any) -> tuple[dict[str, Any], SeatState[Any], dict[str, Array], dict[str, Array], dict[str, Any],]:
+            return self._outputs(
+                _seat_response_with(
+                    state,
+                    kept,
+                    result,
+                    rows,
+                    seen,
+                    self.game,
+                    bot=self.bot,
+                    layout=self.layout,
+                    assets=self.assets,
+                    seat=self.seat,
+                    core_rows=core_rows,
+                )
+            )
+
+        return jax.vmap(response)(states, carry, stepped, written, observed)
+
+    def _tail_request(self, states: SeatState[Any], carry: Any) -> GroupTail | None:
+        carried = tail_carry(self.bot.init, self.game, carry)
+        if carried is None:
+            return None
+        boundary, leaves, _ = carried
+        player = _static_player(self.seat)
+        return tail_request(
+            states.environment_state,
+            self.game,
+            layout=self.layout,
+            seat=(DRAWN_SEAT if player is None else player, states.seat),
+            carry=(boundary, leaves),
+        )
+
+    def _tail_response(self, states: SeatState[Any], carry: Any, stepped: tuple[State, Any, list[Array]], tail: GroupTail) -> tuple[dict[str, Any], SeatState[Any], dict[str, Array], dict[str, Array], dict[str, Any],]:
+        _, _, tree = tail_carry(self.bot.init, self.game, carry)
+
+        def response(state: SeatState[Any], step: TailStep) -> tuple[dict[str, Any], SeatState[Any], dict[str, Array], dict[str, Array], dict[str, Any],]:
+            result = tail_ending(
+                state.environment_state,
+                step,
+                self.game,
+                layout=self.layout,
+                assets=self.assets,
+            )
+            return self._outputs(
+                _tail_seat_step(
+                    state,
+                    result,
+                    step,
+                    jax.tree.unflatten(tree, step.carry),
+                    seat=self.seat,
+                )
+            )
+
+        return jax.vmap(response)(states, tail_steps(stepped, tail))
 
     def _outputs(self, result: SeatStep[Any]) -> tuple[dict[str, Any], SeatState[Any], dict[str, Array], dict[str, Array], dict[str, Any],]:
         infos: dict[str, Any] = {
@@ -316,6 +564,23 @@ class SeatEnv(MultiAgentEnv):
             LEARNER: legal_seat_actions(
                 state, self.game, layout=self.layout, seat=self.seat
             )
+        }
+
+    def _legality_request(self, states: SeatState[Any]) -> State | None:
+        environment_state = states.environment_state
+        if self.layout.mask_form == "packed" or _reads_words(
+            self.bot, environment_state.environment_root, self.game
+        ):
+            return None
+        return environment_state.core_state
+
+    def _masks_from(self, states: SeatState[Any], legality: Legality) -> dict[str, Array]:
+        return {
+            LEARNER: jax.vmap(
+                functools.partial(
+                    _legality_seat_actions, layout=self.layout, seat=self.seat
+                )
+            )(states, legality)
         }
 
     @functools.partial(jax.jit, static_argnums=(0,))

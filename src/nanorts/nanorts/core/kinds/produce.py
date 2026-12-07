@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from nanorts.nanorts.core import units
+from nanorts.nanorts.core import placement, units
 from nanorts.nanorts.core.effect import CompletionRecord, Effect, Increment, Write
 from nanorts.nanorts.core.kinds.action_kind import (
     ActionKind,
@@ -31,12 +31,18 @@ def _is_valid(request: Request) -> Array | np.ndarray:
     state, game = request.state, request.game
     produced_type = request.produced_type
     balance = state.player_resources[jnp.clip(request.owner, 0, PLAYER_COUNT - 1)]
-    return (
+    valid = (
         (produced_type >= 0)
         & (produced_type < game.bucket.unit_type_capacity)
         & game.unit_produces[request.actor_type, _known_type(game, produced_type)]
         & (balance >= _cost(game, produced_type))
         & request.neighbour.free
+    )
+    placeable = request.boards.placeable
+    if placeable is None:
+        return valid
+    return valid & placement.allows(
+        placeable, game, request.owner, request.cell, request.direction, produced_type
     )
 
 
@@ -103,4 +109,5 @@ KIND = ActionKind(
     payload=frozenset({"direction", "produced_type"}),
     legality=_legality,
     complete=_complete,
+    creates_unit=True,
 )

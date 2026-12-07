@@ -36,3 +36,4 @@ class Effect:
     writes: tuple[Write | Increment, ...] = ()
     removal: Removal | None = None
     records: tuple[CompletionRecord, ...] = ()
+    removed_slots: Array | None = None

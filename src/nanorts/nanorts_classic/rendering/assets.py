@@ -79,7 +79,7 @@ def _check_unit_type_capacity(bucket: BucketSpec, types: int) -> None:
     if bucket.unit_type_capacity != types:
         raise RenderError(
             f"BucketSpec.unit_type_capacity is {bucket.unit_type_capacity}, "
-            f"and an Asset set draws the {types} types the supported unit "
+            f"and the Tile set draws the {types} types the supported unit "
             "type table holds"
         )
 
@@ -87,7 +87,7 @@ def _check_unit_type_capacity(bucket: BucketSpec, types: int) -> None:
 def _check_names_every_tile_class(supplied: Mapping[str, np.ndarray], names: tuple[str, ...], types: int) -> None:
     if set(supplied) != set(names):
         raise RenderError(
-            "the Asset set does not name the Tile classes a Bucket of "
+            "the Tile set does not name the Tile classes a Bucket of "
             f"{types} unit types has: it is missing "
             f"{sorted(set(names) - set(supplied))} and holds an unused "
             f"{sorted(set(supplied) - set(names))}"

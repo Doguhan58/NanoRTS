@@ -15,15 +15,23 @@ from nanorts.nanorts_classic import content, observations, rendering
 from nanorts.nanorts_classic.adapters.jaxmarl.actions import (
     AvailActions,
     legal_actions,
+    legality_actions,
     slot_cells,
 )
 from nanorts.nanorts_classic.adapters.jaxmarl.env import (
+    GroupTail,
     JaxMARLStep,
+    TailStep,
     published_components,
     request,
     reset,
+    reset_request,
     respond,
+    responded_with,
     step,
+    tail_ending,
+    tail_request,
+    tail_steps,
     transition,
 )
 from nanorts.nanorts_classic.adapters.jaxmarl.layout import (
@@ -34,12 +42,14 @@ from nanorts.nanorts_classic.adapters.jaxmarl.layout import (
 from nanorts.nanorts_classic.adapters.jaxmarl.observation import Observations, observe
 from nanorts.nanorts_classic.adapters.lifecycle import (
     EnvironmentState,
+    ResetRows,
     spawn_overflowed,
 )
 from nanorts.nanorts_classic.model import (
     PLAYER_COUNT,
     Commands,
     GameConfig,
+    Legality,
     ModelError,
     State,
     StepResult,
@@ -51,7 +61,7 @@ ALL_AGENTS: Final[str] = "__all__"
 ENVIRONMENT_IDS: Final[tuple[str, ...]] = ("NanoRTS-Classic",)
 
 
-def make(env_id: str, *, scenario: GameConfig, utt: UnitTypeTableVersion | None = None, surface: str = "symbolic", partial_observability: bool = False, final_observation: bool = True, feature_dtype: DTypeLike | None = None, reward_components: bool = False) -> NanoRTS:
+def make(env_id: str, *, scenario: GameConfig, utt: UnitTypeTableVersion | None = None, surface: str = "symbolic", partial_observability: bool = False, final_observation: bool = True, autoreset: str = "same_step", feature_dtype: DTypeLike | None = None, reward_components: bool = False) -> NanoRTS:
     if env_id not in ENVIRONMENT_IDS:
         raise ModelError(
             f"jaxmarl.make refuses environment id {env_id!r}: the accepted ids are "
@@ -69,6 +79,7 @@ def make(env_id: str, *, scenario: GameConfig, utt: UnitTypeTableVersion | None 
         surface=surface,
         partial_observability=partial_observability,
         final_observation=final_observation,
+        autoreset=autoreset,
         feature_dtype=feature_dtype,
         reward_components=reward_components,
     )
@@ -85,7 +96,7 @@ def _host_resident[Captured](tree: Captured) -> Captured:
 
 
 class NanoRTS(MultiAgentEnv):
-    def __init__(self, scenario: GameConfig, *, surface: str = "symbolic", partial_observability: bool = False, final_observation: bool = True, feature_dtype: DTypeLike | None = None, reward_components: bool = False) -> None:
+    def __init__(self, scenario: GameConfig, *, surface: str = "symbolic", partial_observability: bool = False, final_observation: bool = True, autoreset: str = "same_step", feature_dtype: DTypeLike | None = None, reward_components: bool = False) -> None:
         if not isinstance(final_observation, bool):
             raise ModelError(
                 f"NanoRTS refuses final_observation={final_observation!r}: it must "
@@ -107,6 +118,7 @@ class NanoRTS(MultiAgentEnv):
             mask_form="rows",
             reward_components=reward_components,
             final_observation=final_observation,
+            autoreset=autoreset,
         )
         self.observation_spaces: dict[str, spaces.Dict] = dict.fromkeys(
             self.agents, _observation_space(self.layout)
@@ -144,6 +156,46 @@ class NanoRTS(MultiAgentEnv):
         return self._outputs(
             respond(state, stepped, self.game, layout=self.layout, assets=self.assets)
         )
+
+    def _reset_request(self, states: EnvironmentState, carry: None, stepped: StepResult) -> tuple[ResetRows, Observations | None] | None:
+        del carry
+        return reset_request(
+            states, stepped, self.game, layout=self.layout, assets=self.assets
+        )
+
+    def _step_response_with(self, states: EnvironmentState, carry: None, stepped: StepResult, written: list[Array], kept: Observations | None) -> tuple[Observations, EnvironmentState, dict[str, Array], dict[str, Array], dict[str, Any],]:
+        del carry
+
+        def response(state: EnvironmentState, result: StepResult, rows: list[Array], seen: Observations | None) -> tuple[Observations, EnvironmentState, dict[str, Array], dict[str, Array], dict[str, Any],]:
+            return self._outputs(
+                responded_with(
+                    state,
+                    result,
+                    rows,
+                    seen,
+                    game=self.game,
+                    layout=self.layout,
+                    assets=self.assets,
+                )
+            )
+
+        return jax.vmap(response)(states, stepped, written, kept)
+
+    def _tail_request(self, states: EnvironmentState, carry: None) -> GroupTail | None:
+        del carry
+        return tail_request(states, self.game, layout=self.layout)
+
+    def _tail_response(self, states: EnvironmentState, carry: None, stepped: tuple[State, Any, list[Array]], tail: GroupTail) -> tuple[Observations, EnvironmentState, dict[str, Array], dict[str, Array], dict[str, Any],]:
+        del carry
+
+        def response(state: EnvironmentState, step: TailStep) -> tuple[Observations, EnvironmentState, dict[str, Array], dict[str, Array], dict[str, Any],]:
+            return self._outputs(
+                tail_ending(
+                    state, step, self.game, layout=self.layout, assets=self.assets
+                )
+            )
+
+        return jax.vmap(response)(states, tail_steps(stepped, tail))
 
     @functools.partial(jax.jit, static_argnums=(0,))
     def step_env(self, key: Array, state: EnvironmentState, actions: dict[str, Array]) -> tuple[Observations, EnvironmentState, dict[str, Array], dict[str, Array], dict[str, Any],]:
@@ -190,6 +242,15 @@ class NanoRTS(MultiAgentEnv):
     @functools.partial(jax.jit, static_argnums=(0,))
     def get_avail_actions(self, state: EnvironmentState) -> AvailActions:
         return legal_actions(state.core_state, self.game, layout=self.layout)
+
+    def _legality_request(self, states: EnvironmentState) -> State | None:
+        return None if self.layout.mask_form == "packed" else states.core_state
+
+    def _masks_from(self, states: EnvironmentState, legality: Legality) -> AvailActions:
+        del states
+        return jax.vmap(functools.partial(legality_actions, layout=self.layout))(
+            legality
+        )
 
     @functools.partial(jax.jit, static_argnums=(0,))
     def get_slot_cells(self, state: EnvironmentState) -> dict[str, Array]:

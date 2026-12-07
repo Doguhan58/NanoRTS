@@ -82,8 +82,8 @@ _TURN_COLUMNS: Final[tuple[str, ...]] = (
     "unit_move_time",
 )
 _BYTES_PER_CELL: Final[int] = 8
-_LANE_BYTES: Final[int] = 1024
-_BYTES_PER_SLOT: Final[int] = 74
+_LANE_BYTES: Final[int] = 704
+_BYTES_PER_SLOT: Final[int] = 22
 _BYTES_PER_ENTITY: Final[int] = 37
 _KERNEL_ROWS: Final[int] = 32
 _KERNEL_COLUMNS: Final[int] = 32
@@ -1599,6 +1599,7 @@ def _init(game: GameConfig) -> Harvesters:
             f"mayari refuses a {bucket.height}x{bucket.width} game: from "
             f"{_CLOCK_WIDTH} cells wide its Java AI reads the clock"
         )
+    whole_act.prove_float_draws()
     capacity = bucket.per_player_capacity
     return Harvesters(
         holder=jnp.full(capacity, ABSENT, jnp.int32),
@@ -1645,20 +1646,21 @@ def _draw_ranks(key: Array, bucket: BucketSpec) -> Array:
 
 
 def _act_by_kernel(key: Array, carry: Harvesters, state: State, game: GameConfig, player: Array | int) -> tuple[Harvesters, Commands]:
+    drawn = whole_act.draws_valid(key) and whole_act.float_draws_served()
     return whole_act.act(
         _TARGET,
         carry,
         state,
         game,
         player,
-        attributes={},
+        attributes={"draws": int(drawn)},
         operands=[
             state.hit_points,
             state.pending_target_cell,
             state.pending_completes_at,
             state.time,
             whole_act.unit_table(game, _TURN_COLUMNS),
-            _draw_ranks(key, game.bucket),
+            jax.random.key_data(key) if drawn else _draw_ranks(key, game.bucket),
         ],
     )
 

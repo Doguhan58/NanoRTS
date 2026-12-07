@@ -37,4 +37,5 @@ KIND = ActionKind(
     payload=frozenset({"none_duration"}),
     legality=_legality,
     complete=_complete,
+    creates_unit=False,
 )

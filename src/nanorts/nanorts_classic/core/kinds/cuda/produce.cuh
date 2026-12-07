@@ -17,6 +17,10 @@ __device__ inline bool produce_type_is_valid(const UnitTable& table, const Actor
     return produced_type >= 0 && produced_type < table.types && table.produces(actor.unit_type, produced_type) && balance >= table.at(produced_type, kCost);
 }
 
+__device__ inline bool produce_is_valid(const UnitTable& table, const Actor& actor, const Neighbour& adjacent, int32_t balance, int produced_type) {
+    return produce_type_is_valid(table, actor, balance, produced_type) && adjacent.free;
+}
+
 template <typename Slot, typename Cell>
 __device__ Removal produce_complete(const Member<Slot, Cell>& member, Row& row) {
     const LaneState<Slot, Cell>& state = member.state;

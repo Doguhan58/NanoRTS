@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import dataclasses
-import functools
-import operator
-from typing import Final
+import math
+from collections.abc import Sequence
+from typing import Any, Final
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
+from jax.custom_batching import custom_vmap
 from jax.typing import DTypeLike
 
+from nanorts import kernels
 from nanorts.nanorts_classic.model import (
     ABSENT,
     ACTION_KIND_COUNT,
     KIND_NONE,
     PLAYER_COUNT,
+    BoardView,
     GameConfig,
     Shape,
     State,
@@ -23,8 +27,8 @@ from nanorts.nanorts_classic.model import (
 )
 from nanorts.nanorts_classic.observations.visibility import (
     observer_index,
-    visibility,
     visible_board,
+    visible_cells,
 )
 
 GROUPS: Final[tuple[str, ...]] = (
@@ -55,18 +59,10 @@ FEATURE_MAP_DTYPES: Final[tuple[jnp.dtype, ...]] = (
     jnp.dtype(jnp.uint8),
 )
 
-_OCCUPANT_WORD: Final[tuple[tuple[str, int, int], ...]] = (
-    ("hit_points", 0, 8),
-    ("carried_resources", 8, 8),
-    ("unit_type", 16, 8),
-    ("pending_action_kind", 24, 4),
-    ("owner", 28, 2),
+_TERRAIN_COLUMN_PADDING: Final[tuple[int, int]] = (
+    GROUPS.index("terrain"),
+    len(GROUPS) - 1 - GROUPS.index("terrain"),
 )
-
-if ACTION_KIND_COUNT > 1 << 4 or PLAYER_COUNT >= 1 << 2:
-    raise ImportError(
-        "the uint8 encode packs every pending kind into 4 bits and every owner into 2"
-    )
 
 
 @jax.tree_util.register_dataclass
@@ -114,13 +110,8 @@ def symbolic(game: GameConfig, state: State, *, observer: int, partial_observabi
         if partial
         else board_view(state, game)
     )
-    owner = board.owner.astype(jnp.int32)
     groups = {
-        "hit_points": board.hit_points,
-        "carried_resources": board.carried_resources,
-        "owner": jnp.where(owner >= 0, ((owner + player) % PLAYER_COUNT) + 1, 0),
-        "unit_type": board.unit_type + 1,
-        "pending_action_kind": jnp.maximum(board.pending_kind, KIND_NONE),
+        **_occupant_groups(board, player),
         "terrain": game.terrain.astype(jnp.int32),
     }
     return SymbolicObservation(
@@ -131,45 +122,139 @@ def symbolic(game: GameConfig, state: State, *, observer: int, partial_observabi
     )
 
 
+def symbolic_pair(game: GameConfig, state: State, *, partial_observability: bool, dtype: DTypeLike = jnp.int32) -> tuple[SymbolicObservation, ...]:
+    partial = partial_mode(partial_observability)
+    published = _feature_map_dtype(dtype)
+    if (
+        published != jnp.dtype(jnp.uint8)
+        or partial
+        or game.bucket.cell_count % 2
+        or game.bucket.cell_count > _KERNEL_CELLS
+    ):
+        return tuple(
+            symbolic(
+                game,
+                state,
+                observer=player,
+                partial_observability=partial,
+                dtype=published,
+            )
+            for player in range(PLAYER_COUNT)
+        )
+    return kernels.dispatch(game, state, kernel=_byte_pair_by_size, program=_byte_pair)
+
+
+def _byte_pair(game: GameConfig, state: State) -> tuple[SymbolicObservation, ...]:
+    return tuple(
+        symbolic(
+            game, state, observer=player, partial_observability=False, dtype=jnp.uint8
+        )
+        for player in range(PLAYER_COUNT)
+    )
+
+
+_KERNEL_CELLS: Final[int] = 24 * 24
+
+_KERNEL_MAP_BYTES: Final[int] = 48 * 2**20
+
+
+@custom_vmap
+def _byte_pair_by_size(game: GameConfig, state: State) -> tuple[SymbolicObservation, ...]:
+    return _byte_pair_by_kernel(game, state)
+
+
+@_byte_pair_by_size.def_vmap
+def _byte_pair_by_size_batched(axis_size: int, in_batched: Sequence[Any], game: GameConfig, state: State) -> tuple[tuple[SymbolicObservation, ...], Any]:
+    map_bytes = PLAYER_COUNT * math.prod(_FEATURE_MAPS.resolve(game.bucket))
+    stage = (
+        _byte_pair_by_kernel
+        if axis_size * map_bytes <= _KERNEL_MAP_BYTES
+        else _byte_pair
+    )
+    axes = jax.tree.map(lambda batched: 0 if batched else None, tuple(in_batched))
+    pair = jax.vmap(stage, in_axes=axes)(game, state)
+    return pair, jax.tree.map(lambda _: True, pair)
+
+
+_FEATURE_MAPS_TARGET: Final[str] = "nanorts_classic_feature_maps"
+
+
+def _byte_pair_by_kernel(game: GameConfig, state: State) -> tuple[SymbolicObservation, ...]:
+    result = jax.ShapeDtypeStruct(_FEATURE_MAPS.resolve(game.bucket), jnp.uint8)
+    maps = kernels.call(
+        _FEATURE_MAPS_TARGET,
+        [
+            state.entity_at,
+            state.hit_points,
+            state.carried_resources,
+            state.owner,
+            state.unit_type,
+            state.pending_kind,
+            game.terrain,
+        ],
+        [result, result],
+    )
+    return tuple(
+        SymbolicObservation(
+            feature_maps=feature_maps, scalars=scalar_vector(state, player)
+        )
+        for player, feature_maps in enumerate(maps)
+    )
+
+
 def _byte_feature_maps(game: GameConfig, state: State, player: int, partial: bool) -> Array:
-    word = _occupant_words(game, state)
-    facts = {
-        name: (word >> shift) & ((1 << width) - 1)
-        for name, shift, width in _OCCUPANT_WORD
-    }
+    capacity = game.bucket.entity_capacity
+    occupant = state.entity_at
+    row = jnp.clip(occupant, 0, capacity - 1).astype(jnp.int32)
+    records = _slot_records(state, player)
     if partial:
-        seen = visibility(game, state, observer=player).visible_cells
-        shown = (facts["owner"] == player + 1) | seen
-        facts = {name: jnp.where(shown, fact, 0) for name, fact in facts.items()}
-    owner = facts["owner"].astype(jnp.int32)
+        seen = visible_cells(game, state, observer=player)
+        owned = jnp.where((state.owner == player)[:, None], records, 0)
+        records = jnp.concatenate([records, owned])
+        row = jnp.where(seen, row, row + capacity)
+    present = occupant != ABSENT
+    records = jnp.concatenate([records, jnp.zeros((1, len(GROUPS)), jnp.uint8)])
+    facts = _take_rows(records, jnp.where(present, row, len(records) - 1))
+    terrain = game.terrain.astype(jnp.uint8)[..., None]
+    return facts | jnp.pad(terrain, ((0, 0), (0, 0), _TERRAIN_COLUMN_PADDING))
+
+
+def _slot_records(state: State, player: int) -> Array:
     groups = {
-        **facts,
-        "owner": jnp.where(owner > 0, ((owner - 1 + player) % PLAYER_COUNT) + 1, 0),
-        "terrain": game.terrain,
+        **_occupant_groups(state, player),
+        "terrain": jnp.zeros_like(state.owner),
     }
     return jnp.stack([groups[name].astype(jnp.uint8) for name in GROUPS], axis=-1)
 
 
-def _occupant_words(game: GameConfig, state: State) -> Array:
-    facts = {
-        "hit_points": state.hit_points,
-        "carried_resources": state.carried_resources,
-        "unit_type": state.unit_type.astype(jnp.int32) + 1,
-        "pending_action_kind": jnp.maximum(
-            state.pending_kind.astype(jnp.int32), KIND_NONE
-        ),
-        "owner": state.owner.astype(jnp.int32) + 1,
+def _occupant_groups(occupants: State | BoardView, player: int) -> dict[str, Array]:
+    owner = occupants.owner.astype(jnp.int32)
+    return {
+        "hit_points": occupants.hit_points,
+        "carried_resources": occupants.carried_resources,
+        "owner": jnp.where(owner >= 0, ((owner + player) % PLAYER_COUNT) + 1, 0),
+        "unit_type": occupants.unit_type + 1,
+        "pending_action_kind": jnp.maximum(occupants.pending_kind, KIND_NONE),
     }
-    word = functools.reduce(
-        operator.or_,
-        [
-            (facts[name].astype(jnp.uint32) & ((1 << width) - 1)) << shift
-            for name, shift, width in _OCCUPANT_WORD
-        ],
-    )
-    occupant = state.entity_at
-    slot = jnp.clip(occupant, 0, game.bucket.entity_capacity - 1)
-    return jnp.where(occupant != ABSENT, word[slot], 0)
+
+
+@custom_vmap
+def _take_rows(table: Array, index: Array) -> Array:
+    return table[index]
+
+
+@_take_rows.def_vmap
+def _take_rows_batched(axis_size: int, in_batched: Sequence[bool], table: Array, index: Array) -> tuple[Array, bool]:
+    table_batched, index_batched = in_batched
+    if not table_batched:
+        return _take_rows(table, index), index_batched
+    if not index_batched:
+        index = jnp.broadcast_to(index, (axis_size, *index.shape))
+    rows = table.shape[1]
+    first_rows = np.arange(0, axis_size * rows, rows, dtype=np.int32)
+    flat = table.reshape(axis_size * rows, *table.shape[2:])
+    lane_rows = first_rows.reshape((axis_size,) + (1,) * (index.ndim - 1))
+    return _take_rows(flat, lane_rows + index), True
 
 
 def scalar_vector(state: State, player: int) -> Array:

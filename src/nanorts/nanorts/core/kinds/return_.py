@@ -73,4 +73,5 @@ KIND = ActionKind(
     payload=frozenset({"direction"}),
     legality=_legality,
     complete=_complete,
+    creates_unit=False,
 )

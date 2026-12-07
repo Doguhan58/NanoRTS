@@ -1,12 +1,14 @@
 #include <cstdint>
 
 #include "astar.cuh"
+#include "random_draw.cuh"
 #include "whole_act.cuh"
 
 namespace {
 
 namespace ffi = xla::ffi;
 namespace astar = nanorts::astar;
+namespace draw = nanorts::random_draw;
 using nanorts::whole_act::Extents;
 using nanorts::whole_act::Lanes;
 using nanorts::whole_act::StateRows;
@@ -18,8 +20,8 @@ constexpr int32_t kMaxWidth = 32;
 
 constexpr int64_t kBytesPerCell = 8;
 static_assert(kBytesPerCell == astar::kScratchBytesPerCell + 1);
-constexpr int64_t kLaneBytes = 1024;
-constexpr int64_t kBytesPerSlot = 74;
+constexpr int64_t kLaneBytes = 704;
+constexpr int64_t kBytesPerSlot = 22;
 constexpr int64_t kBytesPerEntity = 37;
 
 constexpr int32_t kAbsent = -1;
@@ -30,6 +32,7 @@ constexpr int64_t kBeforeEveryKey = -kNoKey - 1;
 constexpr int64_t kKeyRadix = 4294967296LL;
 constexpr int32_t kWait = 1;
 constexpr int kDirections = 4;
+constexpr int64_t kKeyWords = 2;
 
 constexpr int32_t kKindAbsent = -1;
 constexpr int32_t kKindNone = 0;
@@ -210,7 +213,10 @@ __device__ int32_t floor_sqrt(int32_t value, int32_t bound) {
     return root;
 }
 
-template <typename Slot, typename Cell>
+template <bool Keyed>
+using Shuffle = std::conditional_t<Keyed, uint32_t, uint8_t>;
+
+template <typename Slot, typename Cell, bool Keyed>
 struct Inputs {
     StateRows<Slot, Cell> state;
     Lanes<int32_t> table;
@@ -220,7 +226,7 @@ struct Inputs {
     Lanes<int32_t> pending_completes_at;
     Lanes<int32_t> time;
     Lanes<int32_t> turn_table;
-    Lanes<uint8_t> ranks;
+    Lanes<Shuffle<Keyed>> shuffle;
     Lanes<int32_t> holder;
     Lanes<int32_t> order;
     Lanes<int32_t> next_order;
@@ -249,7 +255,7 @@ struct Shared {
     int32_t* target;
     int32_t* holder;
     int32_t* held;
-    int32_t* site_score;
+    int32_t* best_sites;
     int16_t* cell;
     int16_t* future;
     int16_t* hit_points;
@@ -287,6 +293,7 @@ struct Shared {
         carved.taken_rows = rows + 3 * kMaxRows;
         carved.target_rows = rows + 4 * kMaxRows;
         carved.chases = reinterpret_cast<int16_t*>(rows + 5 * kMaxRows);
+        carved.best_sites = reinterpret_cast<int32_t*>(carved.chases + kMaxChases);
         int32_t* words = reinterpret_cast<int32_t*>(lane + kLaneBytes);
         carved.birth = words;
         carved.remaining = words + entities;
@@ -296,8 +303,7 @@ struct Shared {
         carved.target = words;
         carved.holder = words + capacity;
         carved.held = words + 2 * capacity;
-        carved.site_score = words + 3 * capacity;
-        int16_t* halves = reinterpret_cast<int16_t*>(words + (3 + kSites) * capacity);
+        int16_t* halves = reinterpret_cast<int16_t*>(words + 3 * capacity);
         carved.cell = halves;
         carved.future = halves + entities;
         carved.hit_points = halves + 2 * entities;
@@ -326,9 +332,10 @@ struct Shared {
     }
 };
 
-static_assert(5 * kMaxRows * sizeof(uint32_t) + kMaxChases * sizeof(int16_t) <= kLaneBytes, "the lane's rows outgrew their bytes");
+static_assert(5 * kMaxRows * sizeof(uint32_t) + kMaxChases * sizeof(int16_t) + 2 * kAttempts * sizeof(int32_t) <= kLaneBytes, "the lane's rows outgrew their bytes");
 static_assert(4 * 4 + 7 * 2 + 7 == kBytesPerEntity, "the per-entity arrays and their bytes disagree");
-static_assert((3 + kSites) * 4 + 3 * 2 + 4 == kBytesPerSlot, "the per-slot arrays and their bytes disagree");
+static_assert(3 * 4 + 3 * 2 + 4 == kBytesPerSlot, "the per-slot arrays and their bytes disagree");
+static_assert(kAttempts == 2, "build_barracks tries the best two sites");
 
 struct Plan {
     int32_t direction;
@@ -336,11 +343,12 @@ struct Plan {
     bool moved;
 };
 
+template <bool Keyed>
 struct Turn {
     Shared s;
     const int32_t* table;
     const int32_t* turn_table;
-    const uint8_t* ranks;
+    const Shuffle<Keyed>* shuffle;
     int32_t lane;
     int32_t width;
     int32_t height;
@@ -598,7 +606,36 @@ struct Turn {
         return written;
     }
 
+    template <typename Member, typename Precedes>
+    __device__ void rank_into(int16_t* ranked, Member member, Precedes precedes) const {
+        for (int32_t first = 0; first < capacity; first += kThreads) {
+            const int32_t local = first + lane;
+            const bool listed = local < capacity && member(local);
+            int32_t place = 0;
+
+            for (int32_t chunk = 0; chunk < capacity; chunk += kThreads) {
+                unsigned members = __ballot_sync(kEveryThread, chunk + lane < capacity && member(chunk + lane));
+
+                while (listed && members != 0u) {
+                    const int32_t other_local = chunk + __ffs(members) - 1;
+                    members &= members - 1u;
+                    place += precedes(other_local, local) ? 1 : 0;
+                }
+            }
+
+            if (listed) {
+                ranked[place] = static_cast<int16_t>(start + local);
+            }
+        }
+
+        __syncwarp();
+    }
+
     __device__ astar::Path search(int32_t origin, int32_t goal) {
+        if (!may_reach(origin, goal)) {
+            return astar::Path{0, kAbsent, kAbsent, 0};
+        }
+
         for (int32_t c = lane; c < cells; c += kThreads) {
             s.scratch.clear(c, (s.cells[c] & (kFree | kTaken)) == kFree);
         }
@@ -624,6 +661,47 @@ struct Turn {
         const uint32_t above = __shfl_up_sync(kEveryThread, front, 1);
         const uint32_t below = __shfl_down_sync(kEveryThread, front, 1);
         return ((front << 1) & full_row()) | (front >> 1) | (lane > 0 ? above : 0u) | (lane < kThreads - 1 ? below : 0u);
+    }
+
+    __device__ __forceinline__ bool reaches(int32_t origin, uint32_t targets) const {
+        const bool owns_row = lane < height;
+        const uint32_t open = owns_row ? s.free_rows[lane] & ~s.taken_rows[lane] : 0u;
+        uint32_t seeds = 0u;
+
+        for (int d = 0; d < kDirections; ++d) {
+            const int32_t beside = offset_cell(origin, kStepX[d], kStepY[d]);
+
+            if (beside != kAbsent && owns_row && lane == beside / width) {
+                seeds |= 1u << (beside % width);
+            }
+        }
+
+        seeds &= open;
+        uint32_t previous = seeds;
+        uint32_t reached = open & (seeds | spread(seeds));
+
+        while (warp_any(reached != previous) && !warp_any((reached & targets) != 0u)) {
+            previous = reached;
+            reached = open & (reached | spread(reached));
+        }
+
+        return warp_any((reached & targets) != 0u);
+    }
+
+    __device__ __forceinline__ bool may_reach(int32_t origin, int32_t goal) const {
+        const int32_t goal_x = x_of(goal);
+        const int32_t goal_y = y_of(goal);
+        const int32_t dx = x_of(origin) - goal_x;
+        const int32_t dy = y_of(origin) - goal_y;
+
+        if (dx * dx + dy * dy <= 1) {
+            return true;
+        }
+
+        const int32_t row = lane - goal_y;
+        const uint32_t bit = 1u << goal_x;
+        const uint32_t targets = row == 0 ? bit | (bit >> 1) | ((bit << 1) & full_row()) : row == 1 || row == -1 ? bit : 0u;
+        return reaches(origin, targets);
     }
 
     __device__ bool row_bit(uint32_t row, int32_t cell) const {
@@ -740,16 +818,31 @@ struct Turn {
             return;
         }
 
-        const uint32_t packed = ranks[min(draws, 2 * capacity - 1)];
+        const int32_t nth = min(draws, 2 * capacity - 1);
         int32_t drawn = 0;
-        uint32_t place = kDirections;
 
-        for (int d = 0; d < kDirections; ++d) {
-            const uint32_t at_place = (packed >> (2 * d)) & 3u;
+        if constexpr (Keyed) {
+            const draw::Key key = draw::split(draw::Key{shuffle[0], shuffle[1]}, static_cast<uint32_t>(nth));
+            draw::Best best;
 
-            if (passing[d] && at_place < place) {
-                place = at_place;
-                drawn = d;
+            for (int d = 0; d < kDirections; ++d) {
+                if (passing[d]) {
+                    best.offer(draw::gumbel_of(draw::uniform(key, static_cast<uint32_t>(d))), d);
+                }
+            }
+
+            drawn = best.index;
+        } else {
+            const uint32_t packed = shuffle[nth];
+            uint32_t place = kDirections;
+
+            for (int d = 0; d < kDirections; ++d) {
+                const uint32_t at_place = (packed >> (2 * d)) & 3u;
+
+                if (passing[d] && at_place < place) {
+                    place = at_place;
+                    drawn = d;
+                }
             }
         }
 
@@ -868,29 +961,8 @@ struct Turn {
         }
 
         __syncwarp();
-        const bool owns_row = lane < height;
-        const uint32_t targets = owns_row ? s.target_rows[lane] : 0u;
-        const uint32_t open = owns_row ? s.free_rows[lane] & ~s.taken_rows[lane] : 0u;
-        uint32_t seeds = 0u;
-
-        for (int d = 0; d < kDirections; ++d) {
-            const int32_t beside = offset_cell(origin, kStepX[d], kStepY[d]);
-
-            if (beside != kAbsent && owns_row && lane == beside / width) {
-                seeds |= 1u << (beside % width);
-            }
-        }
-
-        seeds &= open;
-        uint32_t previous = seeds;
-        uint32_t reached = open & (seeds | spread(seeds));
-
-        while (warp_any(reached != previous) && !warp_any((reached & targets) != 0u)) {
-            previous = reached;
-            reached = open & (reached | spread(reached));
-        }
-
-        return !warp_any((reached & targets) != 0u);
+        const uint32_t targets = lane < height ? s.target_rows[lane] : 0u;
+        return !reaches(origin, targets);
     }
 
     __device__ int32_t targets_tried() const {
@@ -1185,6 +1257,20 @@ struct Turn {
         return on_board(sx, sy) ? sy * width + sx : kAbsent;
     }
 
+    __device__ void rank_site(int32_t index, int32_t score) {
+        int32_t* const best = s.best_sites;
+
+        if (best[1] == kAbsent || score > best[0]) {
+            best[2] = best[0];
+            best[3] = best[1];
+            best[0] = score;
+            best[1] = index;
+        } else if (best[3] == kAbsent || score > best[2]) {
+            best[2] = score;
+            best[3] = index;
+        }
+    }
+
     __device__ int32_t score_sites() {
         const int32_t rows = list_in_unit_order([&](int32_t slot) { return s.type[slot] == kTypeBase; }, 0);
 
@@ -1200,6 +1286,11 @@ struct Turn {
         }
 
         const bool any_barracks = barracks > 0 || planned_barracks() > 0;
+
+        if (lane == 0) {
+            s.best_sites[1] = kAbsent;
+            s.best_sites[3] = kAbsent;
+        }
 
         for (int32_t row = 0; row < rows; ++row) {
             for (int32_t k = 0; k < kSites; ++k) {
@@ -1220,7 +1311,7 @@ struct Turn {
                 }
 
                 if (lane == 0) {
-                    s.site_score[row * kSites + k] = score;
+                    rank_site(row * kSites + k, score);
                 }
             }
         }
@@ -1238,25 +1329,13 @@ struct Turn {
 
         const int32_t rows = score_sites();
         const int32_t entries = rows * kSites;
-        int32_t removed[kAttempts] = {kAbsent, kAbsent};
+        const int32_t* const best = s.best_sites;
         bool done = false;
 
         for (int32_t tries = 0; tries < kAttempts && !done; ++tries) {
-            Pick best = nothing_picked();
-
-            for (int32_t index = lane; index < entries; index += kThreads) {
-                bool remaining = true;
-
-                for (int32_t r = 0; r < tries; ++r) {
-                    remaining = remaining && index != removed[r];
-                }
-
-                offer(best, -static_cast<int64_t>(remaining ? s.site_score[index] : kLowest), index);
-            }
-
-            best = least(best);
-            const int32_t index = entries > 0 ? best.index : 0;
-            const int32_t chosen_score = entries - tries > 0 ? s.site_score[index] : kLowest;
+            const bool second = tries > 0 && entries > 1 && (best[2] != kLowest || best[3] < best[1]);
+            const int32_t index = entries > 0 ? best[second ? 3 : 1] : 0;
+            const int32_t chosen_score = entries - tries > 0 ? best[second ? 2 : 0] : kLowest;
             const int32_t site = index < entries ? site_of(index / kSites, index % kSites) : kAbsent;
             bool goes = false;
             bool moved = false;
@@ -1284,7 +1363,6 @@ struct Turn {
             }
 
             done = !goes || moved || built;
-            removed[tries] = index;
         }
     }
 
@@ -1383,7 +1461,7 @@ struct Turn {
         }
     }
 
-    __device__ int32_t workers_per_base(int32_t slot) {
+    __device__ int32_t workers_per_base(int32_t slot, int32_t have) {
         if (width < 9) {
             return 15;
         }
@@ -1392,9 +1470,9 @@ struct Turn {
             return 2;
         }
 
-        const bool apart = separated(slot, true);
-        const int32_t below = enemy_workers / max(enemy_base_count, 1);
-        return apart || time > kLate ? 2 : max(below, 2);
+        const int32_t matched = max(enemy_workers / max(enemy_base_count, 1), 2);
+        const bool apart = time <= kLate && matched > 2 && 2 * own_base_count <= have && have < matched * own_base_count && separated(slot, true);
+        return apart || time > kLate ? 2 : matched;
     }
 
     __device__ int32_t build_worker_direction(int32_t slot) const {
@@ -1453,7 +1531,8 @@ struct Turn {
                 continue;
             }
 
-            const bool enough = width >= 9 && workers + made_workers + producing >= workers_per_base(slot) * own_base_count;
+            const int32_t have = workers + made_workers + producing;
+            const bool enough = width >= 9 && have >= workers_per_base(slot, have) * own_base_count;
 
             if (enough) {
                 continue;
@@ -1504,24 +1583,7 @@ struct Turn {
     }
 
     __device__ void remember_order() {
-        for (int32_t local = lane; local < capacity; local += kThreads) {
-            const int32_t order = s.held[local];
-
-            if (s.holder[local] == kAbsent) {
-                continue;
-            }
-
-            int32_t place = 0;
-
-            for (int32_t other_local = 0; other_local < capacity; ++other_local) {
-                const int32_t other_order = s.held[other_local];
-                place += s.holder[other_local] != kAbsent && (other_order < order || (other_order == order && other_local < local)) ? 1 : 0;
-            }
-
-            s.walk[place] = static_cast<int16_t>(start + local);
-        }
-
-        __syncwarp();
+        rank_into(s.walk, [&](int32_t local) { return s.holder[local] != kAbsent; }, [&](int32_t other_local, int32_t local) { return s.held[other_local] < s.held[local] || (s.held[other_local] == s.held[local] && other_local < local); });
     }
 
     __device__ void worker_action() {
@@ -1811,8 +1873,8 @@ __device__ int32_t scattered(int32_t index, int32_t size) {
     return wrapped >= 0 && wrapped < size ? wrapped : kAbsent;
 }
 
-template <typename Slot, typename Cell>
-__device__ void load(Turn& a, const Inputs<Slot, Cell>& in, int64_t lane_index) {
+template <typename Slot, typename Cell, bool Keyed>
+__device__ void load(Turn<Keyed>& a, const Inputs<Slot, Cell, Keyed>& in, int64_t lane_index) {
     const Shared& s = a.s;
     const int32_t* birth = in.state.birth.at(lane_index);
     const int8_t* unit_type = in.state.unit_type.at(lane_index);
@@ -2105,24 +2167,7 @@ __device__ void load(Turn& a, const Inputs<Slot, Cell>& in, int64_t lane_index) 
     const int32_t total = wrapped_add(a.enemy_balance, warp_sum(near_workers));
     a.weak = a.enemy_future_heavies == 0 && a.enemy_heavies <= 1 && (a.enemy_heavies == 0 || a.lone_hit_points <= 3) && total < a.cost(kTypeHeavy);
 
-    for (int32_t local = lane; local < a.capacity; local += kThreads) {
-        const int32_t slot = a.start + local;
-
-        if (!a.has(slot, kMine)) {
-            continue;
-        }
-
-        const int32_t born = s.birth[slot];
-        int32_t place = 0;
-
-        for (int32_t other_local = 0; other_local < a.capacity; ++other_local) {
-            const int32_t other_slot = a.start + other_local;
-            place += a.has(other_slot, kMine) && s.birth[other_slot] < born ? 1 : 0;
-        }
-
-        s.by_birth[place] = static_cast<int16_t>(slot);
-    }
-
+    a.rank_into(s.by_birth, [&](int32_t local) { return a.has(a.start + local, kMine); }, [&](int32_t other_local, int32_t local) { return s.birth[a.start + other_local] < s.birth[a.start + local]; });
     int32_t own = 0;
 
     for (int32_t local = lane; local < a.capacity; local += kThreads) {
@@ -2133,15 +2178,15 @@ __device__ void load(Turn& a, const Inputs<Slot, Cell>& in, int64_t lane_index) 
     __syncwarp();
 }
 
-template <typename Slot, typename Cell>
-__global__ void __launch_bounds__(kThreads) act_kernel(Inputs<Slot, Cell> in, Outputs out, Extents size) {
+template <typename Slot, typename Cell, bool Keyed>
+__global__ void __launch_bounds__(kThreads) act_kernel(Inputs<Slot, Cell, Keyed> in, Outputs out, Extents size) {
     extern __shared__ uint64_t memory[];
     const int64_t lane_index = blockIdx.x;
-    Turn a;
+    Turn<Keyed> a;
     a.s = Shared::carve(memory, size);
     a.table = in.table.at(lane_index);
     a.turn_table = in.turn_table.at(lane_index);
-    a.ranks = in.ranks.at(lane_index);
+    a.shuffle = in.shuffle.at(lane_index);
     a.lane = threadIdx.x;
     a.width = size.width;
     a.height = size.height;
@@ -2201,9 +2246,9 @@ __global__ void __launch_bounds__(kThreads) act_kernel(Inputs<Slot, Cell> in, Ou
     }
 }
 
-template <typename Slot, typename Cell>
+template <typename Slot, typename Cell, bool Keyed>
 ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, const Outputs& outputs, const Extents& size, int64_t lanes) {
-    Inputs<Slot, Cell> in{};
+    Inputs<Slot, Cell, Keyed> in{};
     const int64_t entities = size.entities;
     const int64_t capacity = size.capacity;
 
@@ -2239,7 +2284,7 @@ ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, c
         return e;
     }
 
-    if (auto e = operands.next(2 * capacity, in.ranks); e.failure()) {
+    if (auto e = operands.next(Keyed ? kKeyWords : 2 * capacity, in.shuffle); e.failure()) {
         return e;
     }
 
@@ -2258,11 +2303,11 @@ ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, c
     const int64_t shared = shared_bytes(size.cells, size.capacity, size.entities);
     static nanorts::whole_act::SharedOptIn opt_in;
 
-    if (auto e = opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell>), shared); e.failure()) {
+    if (auto e = opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell, Keyed>), shared); e.failure()) {
         return e;
     }
 
-    act_kernel<Slot, Cell><<<static_cast<unsigned>(lanes), kThreads, static_cast<size_t>(shared), stream>>>(in, outputs, size);
+    act_kernel<Slot, Cell, Keyed><<<static_cast<unsigned>(lanes), kThreads, static_cast<size_t>(shared), stream>>>(in, outputs, size);
     return nanorts::launched();
 }
 
@@ -2272,9 +2317,11 @@ constexpr int64_t kCarryLeaves = 3;
 constexpr int64_t kHitPointsOperand = nanorts::whole_act::kStateOperands + 2;
 constexpr int64_t kTargetCellOperand = kHitPointsOperand + 1;
 constexpr int64_t kTurnTableOperand = kHitPointsOperand + 4;
-constexpr int64_t kRanksOperand = kHitPointsOperand + 5;
+constexpr int64_t kShuffleOperand = kHitPointsOperand + 5;
+constexpr int64_t kTableDraws = 0;
+constexpr int64_t kKernelDraws = 1;
 
-ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets results, std::string_view build_id) {
+ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets results, std::string_view build_id, int64_t draws) {
     using ffi::DataType;
     constexpr std::string_view kTarget = "nanorts_mayari_act";
 
@@ -2285,7 +2332,7 @@ ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets 
     if (args.size() != kReadOperands + kCarryLeaves || results.size() != kCarryLeaves + 1) {
         return ffi::Error::InvalidArgument(
             "nanorts_mayari_act takes the State leaves, the unit tables, the player, the shuffle "
-            "ranks and the carry, and returns the carry and the Commands");
+            "ranks or the key and the carry, and returns the carry and the Commands");
     }
 
     auto commands = results.get<ffi::AnyBuffer>(kCarryLeaves);
@@ -2296,15 +2343,15 @@ ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets 
 
     ffi::AnyBuffer table_rows = *args.get<ffi::AnyBuffer>(nanorts::whole_act::kStateOperands);
     ffi::AnyBuffer turn_rows = *args.get<ffi::AnyBuffer>(kTurnTableOperand);
-    ffi::AnyBuffer rank_rows = *args.get<ffi::AnyBuffer>(kRanksOperand);
+    ffi::AnyBuffer shuffle_rows = *args.get<ffi::AnyBuffer>(kShuffleOperand);
     const auto issued = (*commands)->dimensions();
     const auto table = table_rows.dimensions();
     const auto turned = turn_rows.dimensions();
 
-    if ((*commands)->element_type() != ffi::S32 || issued.size() != 4 || issued[1] != nanorts::whole_act::kCommandFields || issued[2] != nanorts::whole_act::kPlayers || table.size() != 3 || table[2] != kTableColumns || table_rows.element_type() != ffi::S32 || turned.size() != 3 || turned[1] != table[1] || turned[2] != kTurnColumns || turn_rows.element_type() != ffi::S32 || rank_rows.element_type() != ffi::U8) {
+    if ((*commands)->element_type() != ffi::S32 || issued.size() != 4 || issued[1] != nanorts::whole_act::kCommandFields || issued[2] != nanorts::whole_act::kPlayers || table.size() != 3 || table[2] != kTableColumns || table_rows.element_type() != ffi::S32 || turned.size() != 3 || turned[1] != table[1] || turned[2] != kTurnColumns || turn_rows.element_type() != ffi::S32 || (draws != kTableDraws && draws != kKernelDraws) || shuffle_rows.element_type() != (draws == kKernelDraws ? ffi::U32 : ffi::U8)) {
         return ffi::Error::InvalidArgument(
             "the Commands are `[lanes, 6, 2, C]` int32, the unit tables `[1, T, 6]` and "
-            "`[1, T, 5]` int32, and the shuffle ranks uint8");
+            "`[1, T, 5]` int32, and the shuffle ranks uint8, or the key uint32 data when the kernel draws");
     }
 
     const int64_t lanes = issued[0];
@@ -2366,22 +2413,30 @@ ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets 
         return ffi::Error::Success();
     }
 
-    if (slot == DataType::S16 && cell == DataType::S16) {
-        return launch<int16_t, int16_t>(stream, operands, outputs, size, lanes);
+    const auto launch_drawn = [&](auto keyed) {
+        if (slot == DataType::S16 && cell == DataType::S16) {
+            return launch<int16_t, int16_t, decltype(keyed)::value>(stream, operands, outputs, size, lanes);
+        }
+
+        if (slot == DataType::S16) {
+            return launch<int16_t, int32_t, decltype(keyed)::value>(stream, operands, outputs, size, lanes);
+        }
+
+        if (cell == DataType::S16) {
+            return launch<int32_t, int16_t, decltype(keyed)::value>(stream, operands, outputs, size, lanes);
+        }
+
+        return launch<int32_t, int32_t, decltype(keyed)::value>(stream, operands, outputs, size, lanes);
+    };
+
+    if (draws == kKernelDraws) {
+        return launch_drawn(std::true_type{});
     }
 
-    if (slot == DataType::S16) {
-        return launch<int16_t, int32_t>(stream, operands, outputs, size, lanes);
-    }
-
-    if (cell == DataType::S16) {
-        return launch<int32_t, int16_t>(stream, operands, outputs, size, lanes);
-    }
-
-    return launch<int32_t, int32_t>(stream, operands, outputs, size, lanes);
+    return launch_drawn(std::false_type{});
 }
 
-const nanorts::Kernels nanorts_mayari_act_kernels("nanorts_mayari_act", {nanorts::kernel(act_kernel<int16_t, int16_t>), nanorts::kernel(act_kernel<int16_t, int32_t>), nanorts::kernel(act_kernel<int32_t, int16_t>), nanorts::kernel(act_kernel<int32_t, int32_t>)});
+const nanorts::Kernels nanorts_mayari_act_kernels("nanorts_mayari_act", {nanorts::kernel(act_kernel<int16_t, int16_t, false>), nanorts::kernel(act_kernel<int16_t, int32_t, false>), nanorts::kernel(act_kernel<int32_t, int16_t, false>), nanorts::kernel(act_kernel<int32_t, int32_t, false>), nanorts::kernel(act_kernel<int16_t, int16_t, true>), nanorts::kernel(act_kernel<int16_t, int32_t, true>), nanorts::kernel(act_kernel<int32_t, int16_t, true>), nanorts::kernel(act_kernel<int32_t, int32_t, true>)});
 
 }
 
@@ -2390,4 +2445,5 @@ NANORTS_HANDLER(nanorts_mayari_act, Act,
                     .Ctx<ffi::PlatformStream<cudaStream_t>>()
                     .RemainingArgs()
                     .RemainingRets()
-                    .Attr<std::string_view>("build_id"));
+                    .Attr<std::string_view>("build_id")
+                    .Attr<int64_t>("draws"));

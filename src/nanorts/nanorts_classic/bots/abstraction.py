@@ -854,7 +854,7 @@ _DecideStage = Callable[[_Ordered], _Decided]
 
 def _decide(ordered: _Ordered, bucket: BucketSpec) -> _Decided:
     kernel, program = _decide_stages(bucket)
-    if bucket.cell_count > _CHAIN_CELLS:
+    if not pathfinding.fits_kernel(bucket):
         return program(ordered)
     return kernels.dispatch(ordered, kernel=kernel, program=program)
 
@@ -965,12 +965,6 @@ def _walk_step(walk: _Walk, entry: _Plan, path: pathfinding.Path, ordered: _Pass
 
 
 _CHAIN_TARGET = "nanorts_classic_astar_chain"
-
-_SHARED_BYTES = 48 * 1024
-
-_CHAIN_BYTES_PER_CELL = 8
-
-_CHAIN_CELLS = _SHARED_BYTES // _CHAIN_BYTES_PER_CELL
 
 _KEEP_RULE_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("kind", "kind"),

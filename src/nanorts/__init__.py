@@ -17,6 +17,7 @@ RECOMMENDED_COMPILER_OPTIONS: Mapping[str, str] = types.MappingProxyType(
             "FUSION,WHILE,CONDITIONAL,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,"
             "CUBLAS,CUBLASLT,CUDNN,CONVOLUTION"
         ),
+        "xla_gpu_graph_min_graph_size": "2",
         "xla_gpu_memory_limit_slop_factor": "300",
     }
 )

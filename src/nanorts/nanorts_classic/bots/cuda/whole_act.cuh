@@ -5,6 +5,8 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <vector>
 
 #include "nanorts_ffi.cuh"
 
@@ -17,6 +19,7 @@ constexpr int kCommandFields = 6;
 constexpr int kWarp = 32;
 constexpr int kMinThreads = 64;
 constexpr int kMaxThreads = 256;
+constexpr int kBigMaxThreads = 1024;
 constexpr int64_t kSharedLimit = 49152;
 constexpr int64_t kSharedOptInLimit = 232448;
 constexpr int kMaxDevices = 64;
@@ -65,18 +68,60 @@ inline int threads_for(int64_t capacity) {
     return rounded < kMinThreads ? kMinThreads : static_cast<int>(rounded);
 }
 
+template <int Bound>
+using ThreadBound = std::integral_constant<int, Bound>;
+
+template <int Big>
+constexpr ThreadBound<Big> big_bound() {
+    static_assert(Big > kMaxThreads && Big <= kBigMaxThreads && Big % kWarp == 0, "a second whole-act instance is bound past 256 threads, at most 1,024, in whole warps");
+    return {};
+}
+
+template <int Big, typename Launch>
+ffi::Error with_instance(ffi::DataType slot, ffi::DataType cell, int64_t capacity, Launch launch) {
+    using ffi::DataType;
+    const auto with_index_types = [&](auto bound) {
+        if (slot == DataType::S16 && cell == DataType::S16) {
+            return launch(int16_t{}, int16_t{}, bound);
+        }
+
+        if (slot == DataType::S16) {
+            return launch(int16_t{}, int32_t{}, bound);
+        }
+
+        if (cell == DataType::S16) {
+            return launch(int32_t{}, int16_t{}, bound);
+        }
+
+        return launch(int32_t{}, int32_t{}, bound);
+    };
+
+    if (threads_for(capacity) > kMaxThreads) {
+        return with_index_types(big_bound<Big>());
+    }
+
+    return with_index_types(ThreadBound<kMaxThreads>{});
+}
+
+template <int Big, typename Instance>
+std::vector<const void*> instances(Instance instance) {
+    const ThreadBound<kMaxThreads> first{};
+    const ThreadBound<Big> second = big_bound<Big>();
+    return {instance(int16_t{}, int16_t{}, first), instance(int16_t{}, int32_t{}, first), instance(int32_t{}, int16_t{}, first), instance(int32_t{}, int32_t{}, first), instance(int16_t{}, int16_t{}, second), instance(int16_t{}, int32_t{}, second), instance(int32_t{}, int16_t{}, second), instance(int32_t{}, int32_t{}, second)};
+}
+
 inline bool index_type(ffi::DataType type) {
     return type == ffi::DataType::S16 || type == ffi::DataType::S32;
 }
 
 class Operands {
   public:
-    Operands(std::string_view target, ffi::RemainingArgs args, int64_t lanes) : target_(target), args_(args), lanes_(lanes) {}
+    Operands(std::string_view target, ffi::RemainingArgs args, int64_t lanes, int64_t first = 0) : target_(target), args_(args), lanes_(lanes), first_(first) {}
 
     template <typename T>
     ffi::Error next(int64_t elements, Lanes<T>& into) {
         const int64_t index = taken_++;
-        auto buffer = args_.get<ffi::AnyBuffer>(index);
+        auto buffer = args_.get<ffi::AnyBuffer>(first_ + index);
 
         if (!buffer.has_value()) {
             return buffer.error();
@@ -93,11 +138,11 @@ class Operands {
     }
 
     ffi::ErrorOr<ffi::AnyBuffer> at(int64_t index) const {
-        return args_.get<ffi::AnyBuffer>(index);
+        return args_.get<ffi::AnyBuffer>(first_ + index);
     }
 
     int64_t count() const {
-        return static_cast<int64_t>(args_.size());
+        return static_cast<int64_t>(args_.size()) - first_;
     }
 
     ffi::Error refused(const std::string& why) const {
@@ -108,6 +153,7 @@ class Operands {
     std::string_view target_;
     ffi::RemainingArgs args_;
     int64_t lanes_;
+    int64_t first_;
     int64_t taken_ = 0;
 };
 

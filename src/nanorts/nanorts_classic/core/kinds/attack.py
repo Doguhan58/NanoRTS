@@ -3,6 +3,7 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax import Array
 
+from nanorts.nanorts_classic.core import board
 from nanorts.nanorts_classic.core.effect import CompletionRecord, Effect, Removal, Write
 from nanorts.nanorts_classic.core.kinds.action_kind import (
     ActionKind,
@@ -40,7 +41,9 @@ def _is_valid(request: Request) -> Array:
     width, cells = game.bucket.width, game.bucket.cell_count
     target_cell = request.target_cell
     on_board = (target_cell >= 0) & (target_cell < cells)
-    target_slot = state.entity_at.reshape(cells)[jnp.where(on_board, target_cell, 0)]
+    target_slot = board.occupant_slots(state, game.bucket)[
+        jnp.where(on_board, target_cell, 0)
+    ]
     holds_unit = on_board & (target_slot != ABSENT)
     target_owner = jnp.where(
         holds_unit,
@@ -83,9 +86,7 @@ def _owner_table_with_off_board_first(state: State, game: GameConfig) -> Array:
 def _complete(member: Member) -> Effect:
     state, game = member.state, member.game
     cells = game.bucket.cell_count
-    occupant = state.entity_at.reshape(cells)[
-        jnp.clip(member.retained.target_cell, 0, cells - 1)
-    ]
+    occupant = member.occupants()[jnp.clip(member.retained.target_cell, 0, cells - 1)]
     hit = member.performs(KIND_ATTACK) & (occupant != ABSENT)
     victim = jnp.where(hit, occupant, 0)
     damage = game.unit_attack_damage[member.actor_type]
@@ -116,4 +117,5 @@ KIND = ActionKind(
     payload=frozenset({"target_cell"}),
     legality=_legality,
     complete=_complete,
+    creates_unit=False,
 )

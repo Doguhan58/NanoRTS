@@ -18,6 +18,8 @@ def dispatch[T](*operands: Any, kernel: Callable[..., T], program: Callable[...,
     traced = [isinstance(leaf, jax.core.Tracer) for leaf in leaves]
     if not any(traced):
         return _compiled(kernel, program)(*operands)
+    if library.ONLY:
+        return kernel(*operands)
 
     def bound(stage: Callable[..., T]) -> Callable[..., T]:
         def call(*dynamic: Any) -> T:
@@ -36,7 +38,6 @@ def dispatch[T](*operands: Any, kernel: Callable[..., T], program: Callable[...,
 
     return lax.platform_dependent(
         *(leaf for leaf, t in zip(leaves, traced, strict=True) if t),
-        cpu=bound(program),
         cuda=bound(kernel),
         default=bound(program),
     )
@@ -47,6 +48,14 @@ def _compiled(kernel: Callable[..., Any], program: Callable[..., Any]) -> Any:
     return jax.jit(
         lambda *operands: dispatch(*operands, kernel=kernel, program=program)
     )
+
+
+def only(enabled: bool = True) -> None:
+    library.ONLY = enabled
+
+
+def skips_programs() -> bool:
+    return library.ONLY and selected()
 
 
 def selected() -> bool:

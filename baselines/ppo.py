@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import dataclasses
 import functools
 import importlib
@@ -17,12 +16,12 @@ from typing import Any, Literal, NamedTuple, cast
 
 import flax.linen as nn
 import flax.serialization
-import imageio.v3 as iio
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 import yaml
+from baselines import videos as video_files
 from jax import Array
 from jax.extend.random import threefry2x32_p
 
@@ -48,7 +47,6 @@ EDITIONS: Mapping[str, str] = {
 }
 
 SELF_PLAY = "self-play"
-COSTLY_OPPONENTS = ("mayari", "tma")
 
 FEATURE_MAPS = (
     "hit_points",
@@ -71,6 +69,8 @@ DENSE_DECISION_SLOTS = 16_384
 WILSON_Z = 1.959964
 DTYPES = {"float32": jnp.float32, "bfloat16": jnp.bfloat16}
 WANDB_MODES = ("online", "offline", "disabled")
+VIDEO_KEYS = tuple(f"video_{name}" for name in video_files.Look._fields)
+REMOVED_VIDEO_KEYS = ("video_stride", "video_frame_ms")
 OUTCOMES = ("wins", "draws", "losses")
 LOSSES = ("policy_loss", "value_loss", "entropy", "approx_kl", "clip_fraction")
 GRADIENTS = (
@@ -81,7 +81,17 @@ GRADIENTS = (
     "actor_below_eps",
 )
 CRITIC_LAYERS = ("critic_", "value_head")
+EXACT_LAYERS = ("value_head", "slot_logits")
+HEAD_LAYERS = ("slot_input", "slot_logits")
+LOSS_EXACT_LAYERS = (*EXACT_LAYERS, *HEAD_LAYERS)
+FIRST_LAYERS = ("actor_0", "critic_0")
+SHARED_FIRST_LAYERS = ("shared",)
+FOLD_ALIGNMENT = 64
+SPARSE_CELLS = 8
+SPARSE_COLUMNS = 2048
+SPARSE_DEFAULT_CELLS = 64 * 64
 
+_PLANE_STARTS = tuple(int(start) for start in np.cumsum((0, *PLANES[:-1])))
 _STARTS = np.cumsum((0, *ACTION_WIDTHS[:-1]))
 _HEAD = int(_STARTS[-1])
 _FACTOR, _ENTRY = np.divmod(np.arange(SMALL * BLOCK), BLOCK)
@@ -104,6 +114,28 @@ _SMALL_ENTRIES = np.arange(SMALL * BLOCK, dtype=np.uint32).reshape(SMALL, BLOCK)
 _ATTACK_ENTRIES = np.arange(ACTION_WIDTHS[-1], dtype=np.uint32)
 _TINY = np.finfo(np.float32).tiny
 _INDEXED_SLOTS = 2**32 // ACTION_WIDTHS[-1]
+_COMPARED_SLOTS = 32
+
+_CELL_BITS = np.asarray([(width - 1).bit_length() for width in PLANES], np.int32)
+_CELL_SHIFTS = np.cumsum(_CELL_BITS, dtype=np.int32) - _CELL_BITS
+_CELL_MASKS = (1 << _CELL_BITS) - 1
+_CELL_LIMITS = np.asarray(PLANES, np.int32) - 1
+_CELL_CODE = np.dtype(np.uint16 if _CELL_BITS.sum() <= 16 else np.uint32)
+_OWNER = FEATURE_MAPS.index("owner")
+_OWNER_FIELD = int(_CELL_MASKS[_OWNER] << _CELL_SHIFTS[_OWNER])
+_OWNER_SWAP = 3 << int(_CELL_SHIFTS[_OWNER])
+_TERRAIN = FEATURE_MAPS.index("terrain")
+_FOLD_WIDTH = sum(PLANES[:_TERRAIN]) - _TERRAIN
+_FOLD_OFFSETS = np.cumsum((0, *PLANES[: _TERRAIN - 1]), dtype=np.int32) - np.arange(
+    _TERRAIN, dtype=np.int32
+)
+_UNTOUCHED = 2**30
+_ACTION_BITS = np.asarray(
+    [(width - 1).bit_length() for width in ACTION_WIDTHS], np.uint32
+)
+_ACTION_SHIFTS = np.cumsum(_ACTION_BITS, dtype=np.uint32) - _ACTION_BITS
+_ACTION_MASKS = (np.uint32(1) << _ACTION_BITS) - np.uint32(1)
+_BYTE_SHIFTS = np.arange(0, _ACTION_BITS.sum(), 8, dtype=np.uint32)
 
 
 class ConfigError(ValueError): ...
@@ -162,11 +194,13 @@ class Config:
 
     hidden: int = 512
     layers: int = 2
+    shared_first_layer: bool = False
     head_width: int = 128
     window: int = 3
     slot_limit: int = 16
     chunk_slots: int = 1
     dtype: str = "bfloat16"
+    sparse_inputs: bool | None = None
 
     eval_every: int = 10_000_000
     eval_opponents: tuple[str, ...] = (
@@ -181,8 +215,11 @@ class Config:
     roster_every: int = 5
     stop_at_criterion: bool = False
     videos: bool = True
-    video_stride: int = 2
-    video_frame_ms: int = 50
+    video_cycles_per_second: float = 20.0
+    video_frames_per_cycle: int = 1
+    video_container: str = "gif"
+    video_zoom: int = 0
+    video_asset_set: str = "medieval"
 
     wandb_mode: str = "offline"
     wandb_project: str = "nanorts-baselines"
@@ -234,6 +271,7 @@ class _EditionModules(NamedTuple):
     bots: Any
     rendering: Any
     model: Any
+    animation: Any
 
 
 @functools.cache
@@ -244,6 +282,7 @@ def _edition_modules(name: str) -> _EditionModules:
         bots=importlib.import_module(f"{package}.bots"),
         rendering=importlib.import_module(f"{package}.rendering"),
         model=importlib.import_module(f"{package}.model"),
+        animation=importlib.import_module(f"{package}.animation"),
     )
 
 
@@ -293,6 +332,12 @@ def override(config: Config, overrides: Sequence[str]) -> Config:
 
 
 def _replaced(config: Config, values: Mapping[str, Any]) -> Config:
+    removed = sorted(set(values) & set(REMOVED_VIDEO_KEYS))
+    if removed:
+        raise ConfigError(
+            f"removed config keys {removed}: a video shows every cycle of its "
+            f"game, and the keys that set it are {list(VIDEO_KEYS)}"
+        )
     unknown = sorted(set(values) - {field.name for field in dataclasses.fields(Config)})
     if unknown:
         raise ConfigError(f"unknown config keys {unknown}")
@@ -304,6 +349,10 @@ def _replaced(config: Config, values: Mapping[str, Any]) -> Config:
 
 
 def _coerce(name: str, default: Any, value: Any) -> Any:
+    if name == "sparse_inputs":
+        if value is not None and not isinstance(value, bool):
+            raise ConfigError(f"{name}={value!r} is not a bool or null")
+        return value
     if isinstance(default, bool):
         if not isinstance(value, bool):
             raise ConfigError(f"{name}={value!r} is not a bool")
@@ -367,13 +416,16 @@ def _checked(config: Config) -> Config:
         "head_width",
         "chunk_slots",
         "eval_games",
-        "video_stride",
-        "video_frame_ms",
+        "video_frames_per_cycle",
     )
     for name in positive:
         if getattr(config, name) < 1:
             raise ConfigError(f"{name}={getattr(config, name)} must be positive")
-    for name in ("microbatch_rows", "eval_every", "roster_every", "slot_limit"):
+    if not config.video_cycles_per_second > 0:
+        raise ConfigError(
+            f"video_cycles_per_second={config.video_cycles_per_second} must be positive"
+        )
+    for name in ("microbatch_rows", "eval_every", "roster_every", "slot_limit", "video_zoom"):
         if getattr(config, name) < 0:
             raise ConfigError(f"{name}={getattr(config, name)} is negative")
     if config.window not in (1, 3, 5, 7):
@@ -383,9 +435,21 @@ def _checked(config: Config) -> Config:
         ("utt", tuple(member.value for member in model.UnitTypeTableVersion)),
         ("seat", bots.SEAT_RULES),
         ("wandb_mode", WANDB_MODES),
+        ("video_container", video_files.CONTAINERS),
     ):
         if getattr(config, name) not in allowed:
             raise ConfigError(f"{name}={getattr(config, name)!r}; one of {allowed}")
+    frame_ms = video_files.frame_ms(
+        config.video_cycles_per_second, config.video_frames_per_cycle
+    )
+    if config.video_container == "gif" and not video_files.gif_stores(frame_ms):
+        raise ConfigError(
+            f"video_cycles_per_second={config.video_cycles_per_second} with "
+            f"video_frames_per_cycle={config.video_frames_per_cycle} gives "
+            f"{frame_ms:.4g} ms a frame, which a GIF cannot store: a GIF frame lasts "
+            f"a whole multiple of {video_files.GIF_TICK_MS} ms, from "
+            f"{video_files.GIF_SHORTEST_FRAME_MS} ms up"
+        )
     if config.lanes % config.share_total:
         raise ConfigError(f"lanes={config.lanes} is no multiple of the share total")
     if config.batch_size % config.num_minibatches:
@@ -445,28 +509,268 @@ def flat_planes(feature_maps: Array) -> Array:
     return _planes(feature_maps.astype(jnp.int32)).reshape(feature_maps.shape[0], -1)
 
 
+def pack_maps(feature_maps: Array) -> Array:
+    values = jnp.clip(
+        feature_maps[..., : len(PLANES)].astype(jnp.int32), 0, _CELL_LIMITS
+    )
+    return jnp.sum(values << _CELL_SHIFTS, axis=-1).astype(_CELL_CODE)
+
+
+def unpack_maps(codes: Array) -> Array:
+    return (codes[..., None].astype(jnp.int32) >> _CELL_SHIFTS) & _CELL_MASKS
+
+
+def swap_owners(codes: Array, swapped: Array) -> Array:
+    flip = swapped[:, None] & ((codes & _OWNER_FIELD) != 0)
+    return codes ^ jnp.where(flip, _OWNER_SWAP, 0).astype(codes.dtype)
+
+
+def lists_boards(cells: int, capacity: int) -> bool:
+    return cells > 2 * capacity
+
+
+def occupied_cells(codes: Array, empty: Array, capacity: int, dtype: Any) -> tuple[Array, Array]:
+    rows, count = codes.shape
+    occupied = codes != empty
+    cell = jnp.arange(count, dtype=jnp.int32)
+    target = jnp.where(
+        occupied, jnp.cumsum(occupied, axis=-1, dtype=jnp.int32) - 1, capacity + cell
+    )
+    index = (jnp.arange(rows, dtype=jnp.int32)[:, None], target)
+    padding = count + jnp.arange(capacity, dtype=dtype)
+    cells = jnp.broadcast_to(padding, (rows, capacity)).at[index].set(
+        jnp.broadcast_to(cell.astype(dtype), codes.shape),
+        mode="drop",
+        unique_indices=True,
+    )
+    values = jnp.zeros((rows, capacity), codes.dtype).at[index].set(
+        codes, mode="drop", unique_indices=True
+    )
+    return cells, values
+
+
+def placed_cells(empty: Array, cells: Array, values: Array) -> Array:
+    rows = jnp.arange(len(cells), dtype=jnp.int32)[:, None]
+    return empty.at[rows, cells.astype(jnp.int32)].set(
+        values, mode="drop", unique_indices=True
+    )
+
+
+def pack_actions(actions: Array) -> Array:
+    code = jnp.sum(
+        actions.astype(jnp.uint32) << _ACTION_SHIFTS, axis=-1, dtype=jnp.uint32
+    )
+    return ((code[..., None] >> _BYTE_SHIFTS) & np.uint32(255)).astype(jnp.uint8)
+
+
+def unpack_actions(packed: Array) -> Array:
+    code = jnp.sum(packed.astype(jnp.uint32) << _BYTE_SHIFTS, axis=-1, dtype=jnp.uint32)
+    return ((code[..., None] >> _ACTION_SHIFTS) & _ACTION_MASKS).astype(jnp.uint8)
+
+
+@dataclasses.dataclass(frozen=True)
+class Fold:
+    cells: int
+    free: tuple[int, ...]
+    capacity: int = 0
+
+    @property
+    def columns(self) -> int:
+        entries = self.null + bool(self.capacity)
+        return -(-entries // FOLD_ALIGNMENT) * FOLD_ALIGNMENT
+
+    @property
+    def null(self) -> int:
+        return len(self.free) * _FOLD_WIDTH
+
+    @property
+    def walled(self) -> bool:
+        return len(self.free) < self.cells
+
+    def inputs(self, feature_maps: Array, dtype: Any) -> Array:
+        values = feature_maps.reshape(len(feature_maps), self.cells, -1)
+        if self.walled:
+            values = values[:, np.asarray(self.free)]
+        values = values.astype(jnp.int32)
+        entries = jnp.concatenate(
+            [
+                jnp.clip(values[..., index, None], 0, width - 1) == np.arange(1, width)
+                for index, width in enumerate(PLANES[:_TERRAIN])
+            ],
+            axis=-1,
+        ).reshape(len(feature_maps), -1)
+        padding = self.columns - entries.shape[-1]
+        return jnp.pad(entries, ((0, 0), (0, padding))).astype(dtype)
+
+    def prepare(self, kernel: Array) -> tuple[Array, Array]:
+        planes = kernel.reshape(self.cells, sum(PLANES), -1)
+        zero = planes[:, _PLANE_STARTS[:_TERRAIN]]
+        folded = jnp.concatenate(
+            [
+                planes[:, start + 1 : start + width] - zero[:, index, None]
+                for index, (start, width) in enumerate(
+                    zip(_PLANE_STARTS[:_TERRAIN], PLANES[:_TERRAIN], strict=True)
+                )
+            ],
+            axis=1,
+        )
+        if self.walled:
+            folded = folded[np.asarray(self.free)]
+        folded = folded.reshape(-1, planes.shape[-1])
+        wall = np.ones(self.cells, bool)
+        wall[np.asarray(self.free)] = False
+        terrain = np.stack([~wall, wall], axis=-1)[..., None]
+        constant = zero.sum((0, 1)) + jnp.where(
+            terrain, planes[:, _PLANE_STARTS[_TERRAIN] :], 0.0
+        ).sum((0, 1))
+        padding = self.columns - len(folded)
+        return jnp.pad(folded, ((0, padding), (0, 0))), constant
+
+    def occupied(self, codes: Array) -> tuple[Array, Array]:
+        wall = np.ones(self.cells, np.int32)
+        wall[np.asarray(self.free)] = 0
+        empty = (wall << _CELL_SHIFTS[_TERRAIN]).astype(_CELL_CODE)
+        return occupied_cells(
+            codes.reshape(len(codes), -1), jnp.asarray(empty), self.capacity, jnp.int32
+        )
+
+    def listed_columns(self, cells: Array, codes: Array) -> tuple[Array, Array]:
+        table = np.full(self.cells + self.capacity, -1, np.int32)
+        table[np.asarray(self.free)] = np.arange(len(self.free), dtype=np.int32)
+        rank = jnp.asarray(table)[cells.astype(jnp.int32)][..., None]
+        values = unpack_maps(codes)[..., :_TERRAIN]
+        columns = jnp.where(
+            (rank >= 0) & (values > 0),
+            rank * _FOLD_WIDTH + _FOLD_OFFSETS + values - 1,
+            self.null,
+        )
+        padding = -columns.shape[1] % SPARSE_CELLS
+        columns = jnp.pad(
+            columns, ((0, 0), (0, padding), (0, 0)), constant_values=self.null
+        )
+        depth = jnp.max(jnp.sum(cells < self.cells, axis=-1, dtype=jnp.int32))
+        return columns, depth
+
+    def products(self, kernel: Array, columns: Array, depth: Array) -> Array:
+        def body(carry: tuple[Array, Array]) -> tuple[Array, Array]:
+            index, total = carry
+            part = jax.lax.dynamic_slice_in_dim(
+                columns, index * SPARSE_CELLS, SPARSE_CELLS, axis=1
+            )
+            picked = kernel.at[part].get(mode="promise_in_bounds")
+            return index + 1, total + jnp.sum(picked, axis=(1, 2), dtype=jnp.float32)
+
+        _, total = jax.lax.while_loop(
+            lambda carry: carry[0] * SPARSE_CELLS < depth,
+            body,
+            (
+                jnp.int32(0),
+                jnp.zeros((len(columns), kernel.shape[-1]), jnp.float32),
+            ),
+        )
+        return total
+
+    def gradient(self, columns: Array, depth: Array, cotangent: Array, total: Array) -> Array:
+        rows = len(columns)
+
+        def sliced(index: Array) -> Array:
+            part = jax.lax.dynamic_slice_in_dim(
+                columns, index * SPARSE_CELLS, SPARSE_CELLS, axis=1
+            ).reshape(rows, -1)
+            return jnp.where(part < self.null, part, self.columns)
+
+        def marked(carry: tuple[Array, Array]) -> tuple[Array, Array]:
+            index, mark = carry
+            return index + 1, mark.at[sliced(index)].set(True, mode="drop")
+
+        _, mark = jax.lax.while_loop(
+            lambda carry: carry[0] * SPARSE_CELLS < depth,
+            marked,
+            (jnp.int32(0), jnp.zeros(self.columns, bool)),
+        )
+        position = jnp.cumsum(mark, dtype=jnp.int32) - 1
+        span = self.columns + SPARSE_COLUMNS
+        listed = jnp.full(span, self.columns, jnp.int32).at[
+            jnp.where(mark, position, span)
+        ].set(jnp.arange(self.columns, dtype=jnp.int32), mode="drop", unique_indices=True)
+        rank = jnp.append(jnp.where(mark, position, _UNTOUCHED), _UNTOUCHED)
+        owner = jnp.broadcast_to(
+            jnp.arange(rows, dtype=jnp.int32)[:, None],
+            (rows, SPARSE_CELLS * _TERRAIN),
+        )
+
+        def tile(carry: tuple[Array, Array]) -> tuple[Array, Array]:
+            index, total = carry
+            start = index * SPARSE_COLUMNS
+
+            def placed(carry: tuple[Array, Array]) -> tuple[Array, Array]:
+                cell, block = carry
+                local = rank[sliced(cell)] - start
+                local = jnp.where(
+                    (local >= 0) & (local < SPARSE_COLUMNS), local, SPARSE_COLUMNS
+                )
+                return cell + 1, block.at[owner, local].set(
+                    1, mode="drop", unique_indices=True
+                )
+
+            _, block = jax.lax.while_loop(
+                lambda carry: carry[0] * SPARSE_CELLS < depth,
+                placed,
+                (jnp.int32(0), jnp.zeros((rows, SPARSE_COLUMNS), cotangent.dtype)),
+            )
+            part = jax.lax.dot_general(
+                block,
+                cotangent,
+                (((0,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            at = jax.lax.dynamic_slice_in_dim(listed, start, SPARSE_COLUMNS)
+            return index + 1, total.at[at].add(part, mode="drop", unique_indices=True)
+
+        _, total = jax.lax.while_loop(
+            lambda carry: carry[0] * SPARSE_COLUMNS < position[-1] + 1,
+            tile,
+            (jnp.int32(0), total),
+        )
+        return total
+
+
+def fold_for(config: Config) -> Fold:
+    scenario = _scenario(config)
+    wall = np.asarray(scenario.terrain).reshape(-1)
+    started = np.asarray(scenario.initial_state.entity_at).reshape(-1)
+    if np.any(wall & (started != _edition_modules(config.edition).model.ABSENT)):
+        raise ConfigError(
+            f"map {config.map!r} starts a unit on a wall cell, so layer 0 can't fold "
+            "its wall cells into a constant"
+        )
+    capacity = int(scenario.bucket.entity_capacity)
+    sparse = config.sparse_inputs
+    if sparse is None:
+        sparse = wall.size >= SPARSE_DEFAULT_CELLS and lists_boards(
+            wall.size, capacity
+        )
+    return Fold(
+        cells=wall.size,
+        free=tuple(np.flatnonzero(~wall).tolist()),
+        capacity=capacity if sparse else 0,
+    )
+
+
 @functools.cache
 def _window_table(height: int, width: int, window: int) -> tuple[np.ndarray, np.ndarray]:
-    side = width + window - 1
     radius = window // 2
     y, x = np.divmod(np.arange(height * width), width)
     dy, dx = np.divmod(np.arange(window * window), window)
-    row, column = y[:, None] + dy, x[:, None] + dx
-    outside = (
-        (row < radius)
-        | (row >= height + radius)
-        | (column < radius)
-        | (column >= width + radius)
-    )
-    return (row * side + column).astype(np.int32), outside
+    row, column = y[:, None] + dy - radius, x[:, None] + dx - radius
+    outside = (row < 0) | (row >= height) | (column < 0) | (column >= width)
+    clamped = np.clip(row, 0, height - 1) * width + np.clip(column, 0, width - 1)
+    return clamped.astype(np.int32), outside
 
 
-def _padded_grid(feature_maps: Array, window: int) -> Array:
+def _cell_grid(feature_maps: Array) -> Array:
     batch, _, _, maps = feature_maps.shape
-    radius = window // 2
-    return jnp.pad(
-        feature_maps, ((0, 0), (radius, radius), (radius, radius), (0, 0))
-    ).reshape(batch, -1, maps)
+    return feature_maps.reshape(batch, -1, maps)
 
 
 def _encoded_slots(values: Array, outside: Array, cells: Array, mask: Array, *, cell_count: int, dtype: Any) -> Array:
@@ -480,7 +784,7 @@ def _encoded_slots(values: Array, outside: Array, cells: Array, mask: Array, *, 
 
 def slot_features(feature_maps: Array, cells: Array, mask: Array, *, window: int, dtype: Any) -> Array:
     batch, height, width, _ = feature_maps.shape
-    grid = _padded_grid(feature_maps, window)
+    grid = _cell_grid(feature_maps)
     table, outside = _window_table(height, width, window)
     cell = jnp.maximum(cells, 0)
     index = jnp.asarray(table)[cell].reshape(batch, -1)
@@ -498,9 +802,9 @@ def slot_features(feature_maps: Array, cells: Array, mask: Array, *, window: int
 def _listed_slot_features(grid: Array, entry_rows: Array, cells: Array, mask: Array, *, height: int, width: int, window: int, dtype: Any) -> Array:
     table, outside = _window_table(height, width, window)
     cell = jnp.maximum(cells, 0)
-    values = grid[entry_rows[:, None], jnp.asarray(table)[cell]].astype(jnp.int32)
+    values = grid[entry_rows[:, None], jnp.asarray(table)[cell]]
     return _encoded_slots(
-        values,
+        unpack_maps(values) if grid.ndim == 2 else values.astype(jnp.int32),
         jnp.asarray(outside)[cell],
         cells,
         mask,
@@ -510,8 +814,10 @@ def _listed_slot_features(grid: Array, entry_rows: Array, cells: Array, mask: Ar
 
 
 class SlotActorCritic(nn.Module):
+    fold: Fold
     hidden: int = 512
     layers: int = 2
+    shared_first_layer: bool = False
     head_width: int = 128
     window: int = 3
     dtype: str = "bfloat16"
@@ -527,6 +833,8 @@ class SlotActorCritic(nn.Module):
         exact = functools.partial(nn.Dense, dtype=jnp.float32)
         self.actor = [dense(self.hidden) for _ in range(self.layers)]
         self.critic = [dense(self.hidden) for _ in range(self.layers)]
+        if self.shared_first_layer:
+            self.shared = dense(self.hidden)
         self.value_head = exact(1, kernel_init=nn.initializers.orthogonal(1.0))
         self.slot_input = dense(self.head_width)
         self.slot_context = dense(self.head_width, use_bias=False)
@@ -536,21 +844,28 @@ class SlotActorCritic(nn.Module):
 
     def __call__(self, feature_maps: Array, cells: Array, mask: Array) -> tuple[Array, Array]:
         inputs = flat_planes(feature_maps).astype(DTYPES[self.dtype])
+        if self.shared_first_layer:
+            first = self.shared(inputs)
+            firsts = first, first
+        else:
+            firsts = self.actor[0](inputs), self.critic[0](inputs)
+        return self.deep(firsts, feature_maps, cells, mask)
+
+    def deep(self, firsts: Sequence[Array], feature_maps: Array, cells: Array, mask: Array) -> tuple[Array, Array]:
         slots = slot_features(
             feature_maps, cells, mask, window=self.window, dtype=jnp.int8
         )
-        hidden = nn.relu(
-            self.slot_input(slots)
-            + self.slot_context(self._trunk(self.actor, inputs))[:, None, :]
-        )
-        return self.slot_logits(hidden), self._value(inputs)
+        context, value = self.context(firsts)
+        hidden = nn.relu(self.slot_input(slots) + context[:, None, :])
+        return self.slot_logits(hidden), value
 
-    def value(self, feature_maps: Array) -> Array:
-        return self._value(flat_planes(feature_maps).astype(DTYPES[self.dtype]))
+    def value(self, critic: Array) -> Array:
+        return self.value_head(self._trunk(self.critic[1:], nn.relu(critic)))[..., 0]
 
-    def context(self, feature_maps: Array) -> tuple[Array, Array]:
-        inputs = flat_planes(feature_maps).astype(DTYPES[self.dtype])
-        return self.slot_context(self._trunk(self.actor, inputs)), self._value(inputs)
+    def context(self, firsts: Sequence[Array]) -> tuple[Array, Array]:
+        actor, critic = firsts
+        trunk = self._trunk(self.actor[1:], nn.relu(actor))
+        return self.slot_context(trunk), self.value(critic)
 
     def head(self, slots: Array, context: Array) -> Array:
         return self.slot_logits(nn.relu(self.slot_input(slots) + context))
@@ -560,26 +875,122 @@ class SlotActorCritic(nn.Module):
             x = nn.relu(layer(x))
         return x
 
-    def _value(self, inputs: Array) -> Array:
-        return self.value_head(self._trunk(self.critic, inputs))[..., 0]
-
 
 def network(config: Config) -> SlotActorCritic:
     return SlotActorCritic(
+        fold=fold_for(config),
         hidden=config.hidden,
         layers=config.layers,
+        shared_first_layer=config.shared_first_layer,
         head_width=config.head_width,
         window=config.window,
         dtype=config.dtype,
     )
 
 
+def first_layer_names(model: SlotActorCritic) -> tuple[str, ...]:
+    return SHARED_FIRST_LAYERS if model.shared_first_layer else FIRST_LAYERS
+
+
+def cast_params(model: SlotActorCritic, params: Any, exact: Sequence[str] = EXACT_LAYERS) -> Any:
+    dtype = DTYPES[model.dtype]
+    return {
+        "params": {
+            name: layer
+            if name in exact
+            else {**layer, "kernel": layer["kernel"].astype(dtype)}
+            for name, layer in params["params"].items()
+        }
+    }
+
+
+def folded_params(model: SlotActorCritic, params: Any, exact: Sequence[str] = EXACT_LAYERS) -> Any:
+    layers = cast_params(model, params, exact)["params"]
+    names = first_layer_names(model)
+    kernel, constant = model.fold.prepare(
+        jnp.concatenate([params["params"][name]["kernel"] for name in names], axis=-1)
+    )
+    return {
+        "params": {
+            name: {"bias": layer["bias"]} if name in names else layer
+            for name, layer in layers.items()
+        },
+        "first": {"kernel": kernel.astype(DTYPES[model.dtype]), "constant": constant},
+    }
+
+
+def unfolded_grads(model: SlotActorCritic, params: Any, grads: Any) -> Any:
+    names = first_layer_names(model)
+    _, pullback = jax.vjp(
+        model.fold.prepare,
+        jnp.concatenate([params["params"][name]["kernel"] for name in names], axis=-1),
+    )
+    (kernel,) = pullback((grads["first"]["kernel"], grads["first"]["constant"]))
+    layers = grads["params"]
+    return {
+        "params": {
+            **layers,
+            **{
+                name: {**layers[name], "kernel": part}
+                for name, part in zip(
+                    names, jnp.split(kernel, len(names), axis=-1), strict=True
+                )
+            },
+        }
+    }
+
+
+def first_products(model: SlotActorCritic, params: Any, inputs: Array) -> list[Array]:
+    first = params["first"]
+    product = jax.lax.dot_general(
+        inputs,
+        first["kernel"],
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    total = (product + first["constant"]).astype(DTYPES[model.dtype])
+    return jnp.split(total, len(first_layer_names(model)), axis=-1)
+
+
+def biased(model: SlotActorCritic, params: Any, products: Sequence[Array]) -> tuple[Array, ...]:
+    firsts = tuple(
+        product + params["params"][name]["bias"].astype(product.dtype)
+        for product, name in zip(products, first_layer_names(model), strict=True)
+    )
+    return firsts * len(FIRST_LAYERS) if model.shared_first_layer else firsts
+
+
+def gathered_products(model: SlotActorCritic, params: Any, columns: Array, depth: Array) -> list[Array]:
+    first = params["first"]
+    total = model.fold.products(first["kernel"], columns, depth) + first["constant"]
+    return jnp.split(
+        total.astype(DTYPES[model.dtype]), len(first_layer_names(model)), axis=-1
+    )
+
+
+def first_outputs(model: SlotActorCritic, params: Any, feature_maps: Array) -> tuple[Array, ...]:
+    if model.fold.capacity:
+        columns, depth = model.fold.listed_columns(
+            *model.fold.occupied(pack_maps(feature_maps))
+        )
+        return biased(model, params, gathered_products(model, params, columns, depth))
+    inputs = model.fold.inputs(feature_maps, DTYPES[model.dtype])
+    return biased(model, params, first_products(model, params, inputs))
+
+
 def policy(model: SlotActorCritic, params: Any, feature_maps: Array, cells: Array, mask: Array) -> tuple[Array, Array]:
-    return cast(tuple[Array, Array], model.apply(params, feature_maps, cells, mask))
+    firsts = first_outputs(model, params, feature_maps)
+    return cast(
+        tuple[Array, Array],
+        model.apply(
+            params, firsts, feature_maps, cells, mask, method=SlotActorCritic.deep
+        ),
+    )
 
 
 def critic(model: SlotActorCritic, params: Any, feature_maps: Array) -> Array:
-    return cast(Array, model.apply(params, feature_maps, method=SlotActorCritic.value))
+    _, firsts = first_outputs(model, params, feature_maps)
+    return cast(Array, model.apply(params, firsts, method=SlotActorCritic.value))
 
 
 def pad_rows(rows: Array, fill: Any) -> Array:
@@ -611,9 +1022,24 @@ def live_slots(mask: Array) -> Array:
     return jnp.any(mask[..., 1 : ACTION_WIDTHS[0]], axis=-1)
 
 
-def select_slots(live: Array, limit: int) -> Array:
-    order = jnp.argsort(~live, axis=-1, stable=True)
-    return order[..., :limit].astype(jnp.int32)
+def select_slots(live: Array, limit: int) -> tuple[Array, Array]:
+    before = jnp.cumsum(live, axis=-1, dtype=jnp.int32) - live
+    count = jnp.sum(live, axis=-1, keepdims=True, dtype=jnp.int32)
+    slot = jnp.arange(live.shape[-1], dtype=jnp.int32)
+    rank = jnp.where(live, before, count + slot - before)
+    if limit <= _COMPARED_SLOTS:
+        kept = jnp.arange(limit, dtype=jnp.int32)
+        order = jnp.sum(
+            jnp.where(rank[..., None] == kept, slot[:, None], 0),
+            axis=-2,
+            dtype=jnp.int32,
+        )
+        return order, rank
+    rows = jnp.arange(len(live), dtype=jnp.int32)[:, None]
+    order = jnp.zeros_like(rank).at[rows, rank].set(
+        jnp.broadcast_to(slot, rank.shape), unique_indices=True
+    )
+    return order[:, :limit], rank
 
 
 def _taken(values: Array, slots: Array) -> Array:
@@ -751,15 +1177,15 @@ class _SlotChunk(NamedTuple):
     actions: Array
 
 
-def _slot_list(trajectory: Trajectory, window: int) -> _SlotList:
+def _slot_list(trajectory: Trajectory) -> _SlotList:
     live = live_slots(unpack_padded(trajectory.mask))
     counts = jnp.sum(live, axis=-1, dtype=jnp.int32)
     return _SlotList(
-        grid=_padded_grid(trajectory.feature_maps, window),
-        cells=trajectory.cells,
+        grid=trajectory.boards.reshape(len(trajectory.cells), -1),
+        cells=trajectory.cells.astype(jnp.int32),
         mask=trajectory.mask,
-        actions=trajectory.actions,
-        order=select_slots(live, live.shape[-1]),
+        actions=unpack_actions(trajectory.actions),
+        order=select_slots(live, live.shape[-1])[0],
         counts=counts,
         starts=jnp.cumsum(counts) - counts,
     )
@@ -835,10 +1261,12 @@ def _head_terms(head: _ChunkedHead, params: Any, context: Array, listed: _SlotLi
 
 
 def _head_terms_forward(head: _ChunkedHead, params: Any, context: Array, listed: _SlotList) -> Any:
+    compute_params = cast_params(head.model, params)
+
     def body(carry: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
         index, log_prob, entropy = carry
         chunk = head.chunk(listed, index)
-        drawn, spread = head.terms(params, context[chunk.entry_rows], chunk)
+        drawn, spread = head.terms(compute_params, context[chunk.entry_rows], chunk)
         return (
             index + 1,
             log_prob + _row_sums(drawn, chunk.start, listed),
@@ -855,13 +1283,14 @@ def _head_terms_forward(head: _ChunkedHead, params: Any, context: Array, listed:
 def _head_terms_backward(head: _ChunkedHead, residuals: Any, cotangents: tuple[Array, Array]) -> Any:
     params, context, listed = residuals
     d_log_prob, d_entropy = cotangents
+    compute_params = cast_params(head.model, params)
 
     def body(carry: Any) -> Any:
         index, d_params, d_context = carry
         chunk = head.chunk(listed, index)
         _, pullback = jax.vjp(
             lambda params, entry_context: head.terms(params, entry_context, chunk),
-            params,
+            compute_params,
             context[chunk.entry_rows],
         )
         part_params, part_context = pullback(
@@ -872,7 +1301,11 @@ def _head_terms_backward(head: _ChunkedHead, residuals: Any, cotangents: tuple[A
         )
         return (
             index + 1,
-            jax.tree.map(jnp.add, d_params, part_params),
+            jax.tree.map(
+                lambda total, part: total + part.astype(total.dtype),
+                d_params,
+                part_params,
+            ),
             d_context + _row_sums(part_context, chunk.start, listed),
         )
 
@@ -896,14 +1329,10 @@ _head_terms.defvjp(_head_terms_forward, _head_terms_backward)
 
 def live_slot_terms(model: SlotActorCritic, params: Any, context: Array, trajectory: Trajectory, chunk_slots: int) -> tuple[Array, Array]:
     rows, capacity = trajectory.cells.shape
-    _, height, width, _ = trajectory.feature_maps.shape
+    _, height, width = trajectory.boards.shape
     head = _ChunkedHead(model, rows * min(chunk_slots, capacity), height, width)
-    head_params = {
-        "params": {
-            name: params["params"][name] for name in ("slot_input", "slot_logits")
-        }
-    }
-    return _head_terms(head, head_params, context, _slot_list(trajectory, model.window))
+    head_params = {"params": {name: params["params"][name] for name in HEAD_LAYERS}}
+    return _head_terms(head, head_params, context, _slot_list(trajectory))
 
 
 def gae(rewards: Array, values: Array, dones: Array, last_value: Array, *, gamma: float, gae_lambda: float) -> tuple[Array, Array]:
@@ -1004,11 +1433,12 @@ def _scenario(config: Config) -> Any:
     )
 
 
-def _mix(groups: Sequence[tuple[str, str, int]], config: Config, *, final_observation: bool = False, reward_components: bool = False) -> Any:
+def _mix(groups: Sequence[tuple[str, str, int]], config: Config, *, autoreset: str = "same_step", reward_components: bool = False) -> Any:
     scenario = _scenario(config)
     bots = _edition_modules(config.edition).bots
     flags = {
-        "final_observation": final_observation,
+        "final_observation": False,
+        "autoreset": autoreset,
         "reward_components": reward_components,
     }
     built = []
@@ -1027,6 +1457,15 @@ def _mix(groups: Sequence[tuple[str, str, int]], config: Config, *, final_observ
             )
         built.append(bots.Group(environment, lanes))
     return bots.GroupMix(built)
+
+
+def _group_counts(membership: np.ndarray, counts: Array) -> Array:
+    return jnp.einsum(
+        "rg,r...->g...",
+        jnp.asarray(membership, jnp.float32),
+        counts.astype(jnp.float32),
+        precision=jax.lax.Precision.HIGHEST,
+    ).astype(jnp.int32)
 
 
 class _RowLayout:
@@ -1053,7 +1492,99 @@ class _RowLayout:
         return jnp.concatenate(parts)
 
     def per_group(self, counts: Array) -> Array:
-        return jnp.einsum("rg,r...->g...", jnp.asarray(self.membership), counts)
+        return _group_counts(self.membership, counts)
+
+
+class _Boards:
+    def __init__(self, mix: Any, bots: Any) -> None:
+        self.rows = mix.rows
+        self.height, self.width, _ = (
+            mix.groups[0].environment.layout.observation.feature_maps_shape
+        )
+        self.cell_count = self.height * self.width
+        swapped = np.zeros(mix.rows, bool)
+        source = np.arange(mix.rows)
+        terrains, group_rows = [], []
+        for group, rows in zip(mix.groups, mix.slices(), strict=True):
+            environment = group.environment
+            if not (
+                isinstance(environment, bots.SeatEnv)
+                or environment.layout.observation.partial_observability
+            ):
+                mirrored = slice(rows.start + group.lanes, rows.stop)
+                swapped[mirrored] = True
+                source[mirrored] = source[rows.start : rows.start + group.lanes]
+            terrain = np.asarray(environment.game.terrain, np.int32).reshape(-1)
+            terrains.append(
+                np.minimum(terrain, _CELL_LIMITS[_TERRAIN]) << _CELL_SHIFTS[_TERRAIN]
+            )
+            group_rows.append(rows.stop - rows.start)
+        self.board_rows = np.flatnonzero(~swapped)
+        self.board_count = len(self.board_rows)
+        self.board_of = (np.cumsum(~swapped) - 1)[source]
+        self.swapped = swapped
+        self.capacity = max(
+            int(group.environment.game.bucket.entity_capacity) for group in mix.groups
+        )
+        self.listed = lists_boards(self.cell_count, self.capacity)
+        self.cell_dtype = (
+            jnp.int16
+            if self.cell_count + self.capacity <= np.iinfo(np.int16).max
+            else jnp.int32
+        )
+        self.terrains, kinds = np.unique(
+            np.stack(terrains).astype(_CELL_CODE), axis=0, return_inverse=True
+        )
+        self.terrain_of = np.repeat(kinds.reshape(-1), group_rows)[self.board_rows]
+
+    def _empty(self, kinds: Any) -> Array:
+        if len(self.terrains) == 1:
+            return jnp.broadcast_to(self.terrains[0], (len(kinds), self.cell_count))
+        return jnp.asarray(self.terrains)[kinds]
+
+    def stored(self, feature_maps: Array) -> Any:
+        codes = pack_maps(feature_maps)
+        if self.board_count < self.rows:
+            codes = codes[self.board_rows]
+        if not self.listed:
+            return codes
+        return occupied_cells(
+            codes.reshape(self.board_count, -1),
+            self._empty(self.terrain_of),
+            self.capacity,
+            self.cell_dtype,
+        )
+
+    def places(self, steps: int) -> Array | None:
+        if self.board_count == self.rows and not self.listed:
+            return None
+        step, row = jnp.divmod(jnp.arange(steps * self.rows, dtype=jnp.int32), self.rows)
+        board = jnp.asarray(self.board_of)[row]
+        at = step * self.board_count + board
+        swapped = jnp.asarray(self.swapped, jnp.int32)[row]
+        return (at * 2 + swapped) * len(self.terrains) + jnp.asarray(self.terrain_of)[board]
+
+    def entries(self, boards: Any, placed: Array) -> tuple[Array, Array]:
+        at, swapped = jnp.divmod(placed // len(self.terrains), 2)
+        cells, values = (leaf.reshape(-1, self.capacity)[at] for leaf in boards)
+        if self.board_count < self.rows:
+            values = swap_owners(values, swapped == 1)
+        return cells, values
+
+    def taken(self, boards: Any, indices: Array, placed: Array | None) -> Array:
+        shape = (len(indices), self.height, self.width)
+        if placed is None:
+            return boards.reshape(-1, self.cell_count)[indices].reshape(shape)
+        place, kinds = jnp.divmod(placed, len(self.terrains))
+        at, swapped = jnp.divmod(place, 2)
+        if self.listed:
+            cells, values = (leaf.reshape(-1, self.capacity)[at] for leaf in boards)
+            codes = placed_cells(self._empty(kinds), cells, values)
+        else:
+            codes = boards.reshape(-1, self.cell_count)[at]
+        if self.board_count < self.rows:
+            codes = swap_owners(codes, swapped == 1)
+        return codes.reshape(shape)
 
 
 def _outcomes(done: Array, winner: Array, players: Array) -> Array:
@@ -1077,6 +1608,16 @@ class Decision(NamedTuple):
     value: Array
 
 
+def _pairwise_sum(values: Array) -> Array:
+    while values.shape[1] > 1:
+        half = values.shape[1] // 2
+        values = jnp.concatenate(
+            [values[:, :half] + values[:, half : 2 * half], values[:, 2 * half :]],
+            axis=1,
+        )
+    return values[:, 0]
+
+
 def _live_decision(model: SlotActorCritic, params: Any, feature_maps: Array, cells: Array, mask: Array, live: Array, key: Array, chunk_slots: int) -> tuple[Array, Array, Array]:
     batch, height, width, _ = feature_maps.shape
     limit = cells.shape[-1]
@@ -1085,8 +1626,12 @@ def _live_decision(model: SlotActorCritic, params: Any, feature_maps: Array, cel
     counts = jnp.sum(live, axis=-1, dtype=jnp.int32)
     ends = jnp.cumsum(counts)
     starts = ends - counts
-    context, value = model.apply(params, feature_maps, method=SlotActorCritic.context)
-    grid = _padded_grid(feature_maps, model.window)
+    context, value = model.apply(
+        params,
+        first_outputs(model, params, feature_maps),
+        method=SlotActorCritic.context,
+    )
+    grid = _cell_grid(feature_maps)
     keys = jax.random.split(key)
 
     def body(carry: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
@@ -1132,17 +1677,14 @@ def _live_decision(model: SlotActorCritic, params: Any, feature_maps: Array, cel
     )
     selected = jnp.where(live[..., None], actions[list_positions], 0)
     slot_terms = jnp.where(live[..., None], terms[list_positions], 0.0)
-    log_prob = jnp.zeros(batch, jnp.float32)
-    log_prob += jnp.sum(slot_terms[..., :SMALL], axis=(1, 2))
-    log_prob += jnp.sum(slot_terms[..., SMALL], axis=1)
-    return selected, log_prob, value
+    return selected, _pairwise_sum(_pairwise_sum(slot_terms)), value
 
 
 def decide(model: SlotActorCritic, params: Any, feature_maps: Array, cells: Array, rows: Array, key: Array, limit: int, chunk_slots: int) -> Decision:
     capacity = cells.shape[-1]
     padded = pad_rows(rows, False)
     live = live_slots(padded)
-    slots = select_slots(live, min(limit or capacity, capacity))
+    slots, rank = select_slots(live, min(limit or capacity, capacity))
     rows, cells, mask = (_taken(part, slots) for part in (rows, cells, padded))
     if (
         DENSE_DECISION_SLOTS <= slots.size < _INDEXED_SLOTS
@@ -1161,10 +1703,12 @@ def decide(model: SlotActorCritic, params: Any, feature_maps: Array, cells: Arra
     else:
         logits, value = policy(model, params, feature_maps, cells, mask)
         selected, log_prob = sample_actions(key, logits, mask)
-    hit = slots[..., None] == jnp.arange(capacity, dtype=jnp.int32)
-    actions = jnp.sum(
-        jnp.where(hit[..., None], selected[..., None, :], 0), axis=-3, dtype=jnp.int32
-    )
+    kept = slots.shape[-1]
+    actions = jnp.where(
+        (rank < kept)[..., None],
+        _taken(selected, jnp.minimum(rank, kept - 1)),
+        0,
+    ).astype(jnp.uint8)
     unselected = jnp.sum(live, -1, dtype=jnp.int32) - jnp.sum(
         _taken(live, slots), -1, dtype=jnp.int32
     )
@@ -1211,8 +1755,14 @@ def _act(layout: _RowLayout, model: SlotActorCritic, params: Any, states: Any, f
 
 def act(params: Any, feature_maps: Array, cells: Array, mask: Array, key: Array, *, config: Config) -> Array:
     batch = (feature_maps[None], cells[None], mask[None])
+    model = network(config)
     return decide(
-        network(config), params, *batch, key, config.slot_limit, config.chunk_slots
+        model,
+        folded_params(model, params),
+        *batch,
+        key,
+        config.slot_limit,
+        config.chunk_slots,
     ).actions[0]
 
 
@@ -1253,47 +1803,35 @@ def _seated_reset(bots: Any, environment: Any, roots: Array, seats: Array) -> tu
     )(roots, seats)
 
 
-class _Loop:
-    def __init__(self, mix: Any, bots: Any, members: Sequence[int], video_rows: np.ndarray) -> None:
-        self.bounds = mix.slices()
-        self.members = tuple(members)
-        self.whole = len(self.members) == len(self.bounds)
-        self.part = bots.GroupMix([mix.groups[index] for index in self.members])
-        self.layout = _RowLayout(self.part, bots)
-        self.rows = np.concatenate(
-            [
-                np.arange(self.bounds[index].start, self.bounds[index].stop)
-                for index in self.members
-            ]
+def _restarted(mix: Any, ended: Array, starts: tuple[Any, ...], states: tuple[Any, ...]) -> tuple[Any, ...]:
+    return tuple(
+        _held(ended[rows].reshape(-1, group.lanes).any(0), start, state)
+        for group, rows, start, state in zip(
+            mix.groups, mix.slices(), starts, states, strict=True
         )
-        self.video_positions = np.flatnonzero(np.isin(video_rows, self.rows))
-        self.video_rows = np.searchsorted(
-            self.rows, video_rows[self.video_positions]
-        ).astype(np.int32)
-
-    def widened(self, own: Array, held: Array) -> Array:
-        if self.whole:
-            return own
-        pieces, taken = [], 0
-        for index, bound in enumerate(self.bounds):
-            if index in self.members:
-                size = bound.stop - bound.start
-                pieces.append(own[taken : taken + size])
-                taken += size
-            else:
-                pieces.append(held[bound])
-        return jnp.concatenate(pieces)
-
-    def narrowed(self, full: Array) -> Array:
-        if self.whole:
-            return full
-        return jnp.concatenate([full[self.bounds[index]] for index in self.members])
+    )
 
 
-def _ordered(positions: Sequence[np.ndarray], parts: Sequence[Array]) -> Array:
-    joined = jnp.concatenate(parts)
-    order = np.argsort(np.concatenate(positions))
-    return joined if np.array_equal(order, np.arange(order.size)) else joined[order]
+def _core_state(state: Any) -> Any:
+    return getattr(state, "environment_state", state).core_state
+
+
+def _lane_seats(config: Config) -> np.ndarray:
+    agents = _edition_modules(config.edition).jaxmarl.AGENTS
+    return np.repeat(
+        np.asarray([agents.index(seat) for seat in config.eval_seats], np.int32),
+        config.eval_games,
+    )
+
+
+def _held(ended: Array, start: Any, state: Any) -> Any:
+    return jax.tree.map(
+        lambda begun, stepped: jnp.where(
+            ended.reshape(-1, *(1,) * (stepped.ndim - 1)), begun, stepped
+        ),
+        start,
+        state,
+    )
 
 
 class Evaluation:
@@ -1310,34 +1848,22 @@ class Evaluation:
                 for opponent in opponents
             ],
             config,
-            final_observation=videos,
+            autoreset="next_step" if videos else "same_step",
         )
-        self.lane_seats = np.repeat(
-            np.asarray(
-                [modules.jaxmarl.AGENTS.index(seat) for seat in seats], np.int32
-            ),
-            config.eval_games,
-        )
+        self.lane_seats = _lane_seats(config)
         self.layout = _RowLayout(mix, modules.bots)
         self.model = network(config)
         self.videos = videos
-        starts: dict[str, int] = {}
-        for opponent, rows in zip(opponents, mix.slices(), strict=True):
-            starts.setdefault(opponent, rows.start)
-        self.video_rows = np.asarray(list(starts.values()), np.int32)
-        costly = [
-            index
-            for index, opponent in enumerate(opponents)
-            if opponent in COSTLY_OPPONENTS
-        ]
-        rest = [index for index in range(len(opponents)) if index not in costly]
-        self.loops = tuple(
-            _Loop(mix, modules.bots, members, self.video_rows)
-            for members in [*([index] for index in costly), rest]
-            if members
+        self.animation = modules.animation
+        groups: dict[str, int] = {}
+        for index, opponent in enumerate(opponents):
+            groups.setdefault(opponent, index)
+        self.video_groups = tuple(groups.values())
+        self.video_rows = np.asarray(
+            [mix.slices()[group].start for group in self.video_groups], np.int32
         )
 
-    def play(self, params: Any, key: Array) -> tuple[Array, Array | None, Array]:
+    def play(self, params: Any, key: Array) -> tuple[Array, Any, Array]:
         mix = self.layout.mix
         key, environment_key = jax.random.split(key)
         roots = jax.random.split(environment_key, mix.lanes)
@@ -1354,34 +1880,30 @@ class Evaluation:
         start = jnp.concatenate(
             [observation.feature_maps for observation in observations]
         )
-        held = (start, mix.get_slot_cells(states), mix.get_avail_actions(states))
-        finals = [self._played(loop, params, key, states, held) for loop in self.loops]
-        outcome = _ordered(
-            [loop.rows for loop in self.loops], [final.outcome for final in finals]
-        )
-        video_positions = [loop.video_positions for loop in self.loops]
-        frames = (
-            _ordered(video_positions, [final.frames for final in finals])
-            if self.videos
-            else None
-        )
-        lengths = _ordered(video_positions, [final.lengths for final in finals])
-        outcomes = outcome.reshape(
+        final = self._played(folded_params(self.model, params), key, states, start)
+        outcomes = final.outcome.reshape(
             len(self.cases), self.config.eval_games, len(OUTCOMES)
         )
-        return outcomes.sum(1, dtype=jnp.int32), frames, lengths
+        return outcomes.sum(1, dtype=jnp.int32), final.recording, final.lengths
 
-    def _played(self, loop: _Loop, params: Any, key: Array, states: tuple[Any, ...], held: tuple[Array, Array, Array]) -> Any:
-        part, cycles = loop.part, self.config.max_cycles
-        held_maps, held_cells, held_masks = held
-        start = loop.narrowed(held_maps)
-        video_rows = jnp.asarray(loop.video_rows)
-        frames = None
+    def _snapshots(self, states: tuple[Any, ...]) -> Any:
+        taken = [
+            self.animation.snapshot(_core_state(states[group]))
+            for group in self.video_groups
+        ]
+        return jax.tree.map(lambda *leaves: jnp.stack([leaf[0] for leaf in leaves]), *taken)
+
+    def _played(self, params: Any, key: Array, start_states: tuple[Any, ...], start: Array) -> Any:
+        mix, cycles = self.layout.mix, self.config.max_cycles
+        video_rows = jnp.asarray(self.video_rows)
+        recording = None
         if self.videos:
-            frames = jnp.zeros(
-                (len(video_rows), cycles + 1, *start.shape[1:]), start.dtype
+            recording = jax.tree.map(
+                lambda leaf: jnp.zeros(
+                    (leaf.shape[0], cycles + 1, *leaf.shape[1:]), leaf.dtype
+                ).at[:, 0].set(leaf),
+                self._snapshots(start_states),
             )
-            frames = frames.at[:, 0].set(start[video_rows])
 
         class Carry(NamedTuple):
             cycle: Array
@@ -1391,7 +1913,7 @@ class Evaluation:
             outcome: Array
             ended: Array
             lengths: Array
-            frames: Array | None
+            recording: Any
 
         def going(carry: Carry) -> Array:
             return (carry.cycle < cycles) & jnp.any(~carry.ended)
@@ -1399,39 +1921,43 @@ class Evaluation:
         def cycle(carry: Carry) -> Carry:
             key, step_key = jax.random.split(carry.key)
             step_key, sample_key = jax.random.split(step_key)
-            masks = part.get_avail_actions(carry.states)
+            masks = mix.get_avail_actions(carry.states)
             decision = decide(
                 self.model,
                 params,
-                loop.widened(carry.maps, held_maps),
-                loop.widened(part.get_slot_cells(carry.states), held_cells),
-                loop.widened(masks, held_masks),
+                carry.maps,
+                mix.get_slot_cells(carry.states),
+                masks,
                 sample_key,
                 self.config.slot_limit,
                 self.config.chunk_slots,
             )
-            observations, following, _, done, infos = part.step(
-                step_key, carry.states, loop.narrowed(decision.actions)
+            observations, following, _, done, infos = mix.step(
+                step_key, carry.states, decision.actions
             )
-            players = loop.layout.players(carry.states)
+            players = self.layout.players(carry.states)
             first = done & ~carry.ended
-            frames = carry.frames
-            if frames is not None:
-                frame = infos["final_observation"].feature_maps[video_rows]
-                frames = jax.lax.dynamic_update_slice_in_dim(
-                    frames, frame[:, None], carry.cycle + 1, axis=1
+            ended = carry.ended | done
+            recording = carry.recording
+            if recording is not None:
+                recording = jax.tree.map(
+                    lambda kept, leaf: jax.lax.dynamic_update_slice_in_dim(
+                        kept, leaf[:, None], carry.cycle + 1, axis=1
+                    ),
+                    recording,
+                    self._snapshots(following),
                 )
             return Carry(
                 cycle=carry.cycle + 1,
-                states=following,
+                states=_restarted(mix, ended, start_states, following),
                 maps=observations.feature_maps,
                 key=key,
                 outcome=carry.outcome + _outcomes(first, infos["winner"], players),
-                ended=carry.ended | done,
+                ended=ended,
                 lengths=jnp.where(
                     carry.ended[video_rows], carry.lengths, carry.lengths + 1
                 ),
-                frames=frames,
+                recording=recording,
             )
 
         return jax.lax.while_loop(
@@ -1439,19 +1965,19 @@ class Evaluation:
             cycle,
             Carry(
                 cycle=jnp.int32(0),
-                states=tuple(states[index] for index in loop.members),
+                states=start_states,
                 maps=start,
                 key=key,
-                outcome=jnp.zeros((part.rows, len(OUTCOMES)), jnp.int32),
-                ended=jnp.zeros(part.rows, jnp.bool_),
+                outcome=jnp.zeros((mix.rows, len(OUTCOMES)), jnp.int32),
+                ended=jnp.zeros(mix.rows, jnp.bool_),
                 lengths=jnp.zeros(len(video_rows), jnp.int32),
-                frames=frames,
+                recording=recording,
             ),
         )
 
 
 class Trajectory(NamedTuple):
-    feature_maps: Array
+    boards: Any
     cells: Array
     mask: Array
     actions: Array
@@ -1477,7 +2003,7 @@ class Result(NamedTuple):
     metrics: dict[str, Array]
 
 
-Host = Callable[[str, np.ndarray, np.ndarray, dict[str, np.ndarray]], None]
+Host = Callable[[str, np.ndarray, np.ndarray, dict[str, Any]], None]
 
 
 class Training:
@@ -1492,7 +2018,9 @@ class Training:
             config,
             reward_components=True,
         )
-        self.layout = _RowLayout(self.mix, _edition_modules(config.edition).bots)
+        bots = _edition_modules(config.edition).bots
+        self.layout = _RowLayout(self.mix, bots)
+        self.boards = _Boards(self.mix, bots)
         self.rows, self.lanes = self.mix.rows, self.mix.lanes
         self.capacity = self.layout.capacity
         self.slots = min(config.slot_limit or self.capacity, self.capacity)
@@ -1580,13 +2108,14 @@ class Training:
     def collect(self, runner: Runner) -> tuple[Runner, Trajectory, dict[str, Array]]:
         lane_rows = jnp.asarray(self.layout.lane_rows)
         weights = jnp.asarray(self.config.reward_weights, jnp.float32)
+        compute_params = folded_params(self.model, runner.params)
 
         def cycle(runner: Runner, _: None) -> tuple[Runner, Any]:
             key, step_key = jax.random.split(runner.key)
             step = _act(
                 self.layout,
                 self.model,
-                runner.params,
+                compute_params,
                 runner.env_states,
                 runner.feature_maps,
                 step_key,
@@ -1613,10 +2142,10 @@ class Training:
                 "unselected_slots": jnp.sum(decision.unselected, dtype=jnp.int32),
             }
             transition = Trajectory(
-                feature_maps=runner.feature_maps,
-                cells=decision.cells,
+                boards=self.boards.stored(runner.feature_maps),
+                cells=decision.cells.astype(self.boards.cell_dtype),
                 mask=pack_mask(decision.rows),
-                actions=decision.selected.astype(jnp.uint8),
+                actions=pack_actions(decision.selected),
                 log_prob=decision.log_prob,
                 value=decision.value,
                 reward=reward,
@@ -1636,11 +2165,11 @@ class Training:
         )
         return runner, trajectory, jax.tree.map(lambda leaf: leaf.sum(0), stats)
 
-    def _loss(self, params: Any, batch: tuple[Trajectory, Array, Array]) -> Any:
+    def _loss(self, params: Any, products: Sequence[Array], batch: tuple[Trajectory, Array, Array]) -> Any:
         trajectory, advantages, returns = batch
         config = self.config
         context, value = self.model.apply(
-            params, trajectory.feature_maps, method=SlotActorCritic.context
+            params, biased(self.model, params, products), method=SlotActorCritic.context
         )
         log_prob, entropy = live_slot_terms(
             self.model, params, context, trajectory, config.chunk_slots
@@ -1664,45 +2193,108 @@ class Training:
             trajectory.reward,
             trajectory.value,
             trajectory.done,
-            critic(self.model, runner.params, runner.feature_maps),
+            critic(
+                self.model,
+                folded_params(self.model, runner.params),
+                runner.feature_maps,
+            ),
             gamma=config.gamma,
             gae_lambda=config.gae_lambda,
         )
         steps, flat_advantages, flat_returns = jax.tree.map(
             lambda leaf: leaf.reshape((self.batch_size, *leaf.shape[2:])),
-            (trajectory, advantages, returns),
+            (trajectory._replace(boards=None), advantages, returns),
         )
         microbatches = config.minibatch_rows // config.microbatch
+        places = self.boards.places(config.num_steps)
 
-        def gradient(params: Any, indices: Array, normalized: Array) -> Any:
+        def gradient(compute_params: Any, indices: Array, normalized: Array, placed: Array | None, total: Array | None = None) -> Any:
             batch = (
-                jax.tree.map(lambda leaf: leaf[indices], steps),
+                jax.tree.map(lambda leaf: leaf[indices], steps)._replace(
+                    boards=self.boards.taken(trajectory.boards, indices, placed)
+                ),
                 normalized,
                 flat_returns[indices],
             )
-            return jax.grad(self._loss, has_aux=True)(params, batch)
+            fold = self.model.fold
+            if fold.capacity:
+                columns, depth = fold.listed_columns(
+                    *(
+                        self.boards.entries(trajectory.boards, placed)
+                        if self.boards.listed
+                        else fold.occupied(batch[0].boards)
+                    )
+                )
+                products = gathered_products(
+                    self.model, compute_params, columns, depth
+                )
+            else:
+                inputs = fold.inputs(
+                    unpack_maps(batch[0].boards), DTYPES[self.model.dtype]
+                )
+                products = first_products(self.model, compute_params, inputs)
+            (grads, cotangents), info = jax.grad(
+                self._loss, argnums=(0, 1), has_aux=True
+            )(
+                {"params": compute_params["params"]},
+                products,
+                batch,
+            )
+            cotangent = jnp.concatenate(cotangents, axis=-1)
+            first = {
+                "kernel": fold.gradient(
+                    columns,
+                    depth,
+                    cotangent,
+                    jnp.zeros((fold.columns, cotangent.shape[-1]), jnp.float32)
+                    if total is None
+                    else total,
+                )
+                if fold.capacity
+                else jax.lax.dot_general(
+                    inputs,
+                    cotangent,
+                    (((0,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                ),
+                "constant": jnp.sum(cotangent, axis=0, dtype=jnp.float32),
+            }
+            grads = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), grads)
+            return {**grads, "first": first}, info
 
-        def minibatch(carry: Any, indices: Array) -> tuple[Any, tuple[LossInfo, GradientInfo]]:
+        def minibatch(carry: Any, part: tuple[Array, Array | None]) -> tuple[Any, tuple[LossInfo, GradientInfo]]:
             params, opt_state = carry
+            indices, placed = part
+            compute_params = folded_params(self.model, params, LOSS_EXACT_LAYERS)
             normalized = normalized_advantages(flat_advantages[indices])
             if microbatches == 1:
-                grads, info = gradient(params, indices, normalized)
+                grads, info = gradient(compute_params, indices, normalized, placed)
             else:
 
-                def accumulate(total: Any, part: tuple[Array, Array]) -> Any:
-                    grads, info = gradient(params, *part)
-                    return jax.tree.map(jnp.add, total, grads), info
+                def accumulate(total: Any, part: tuple[Array, Array, Array | None]) -> Any:
+                    if not self.model.fold.capacity:
+                        grads, info = gradient(compute_params, *part)
+                        return jax.tree.map(jnp.add, total, grads), info
+                    grads, info = gradient(
+                        compute_params, *part, total["first"]["kernel"]
+                    )
+                    summed = jax.tree.map(jnp.add, total, grads)
+                    first = {**summed["first"], "kernel": grads["first"]["kernel"]}
+                    return {**summed, "first": first}, info
 
                 grads, parts = jax.lax.scan(
                     accumulate,
-                    jax.tree.map(jnp.zeros_like, params),
-                    (
-                        indices.reshape(microbatches, -1),
-                        normalized.reshape(microbatches, -1),
+                    jax.tree.map(
+                        lambda leaf: jnp.zeros(leaf.shape, jnp.float32), compute_params
+                    ),
+                    jax.tree.map(
+                        lambda part: part.reshape(microbatches, -1),
+                        (indices, normalized, placed),
                     ),
                 )
                 grads = jax.tree.map(lambda leaf: leaf / microbatches, grads)
                 info = jax.tree.map(lambda leaf: leaf.mean(0), parts)
+            grads = unfolded_grads(self.model, params, grads)
             updates, opt_state = self.optimizer.update(grads, opt_state, params)
             gradients = gradient_info(
                 grads, max_grad_norm=config.max_grad_norm, adam_eps=config.adam_eps
@@ -1716,7 +2308,9 @@ class Training:
                 config.num_minibatches, config.minibatch_rows
             )
             (params, opt_state), info = jax.lax.scan(
-                minibatch, (params, opt_state), order
+                minibatch,
+                (params, opt_state),
+                (order, None if places is None else places[order]),
             )
             return (params, opt_state, key), info
 
@@ -1742,7 +2336,7 @@ class Training:
 
     def _evaluated(self, evaluation: Evaluation, roster: bool, run: Array, number: Array) -> Callable[[Any, Array], None]:
         def play(params: Any, key: Array) -> None:
-            outcomes, frames, lengths = evaluation.play(params, key)
+            outcomes, recording, lengths = evaluation.play(params, key)
             flag = jnp.bool_(roster)
             jax.debug.callback(
                 functools.partial(self.host, "evaluation"),
@@ -1750,12 +2344,12 @@ class Training:
                 number,
                 {"outcomes": outcomes, "roster": flag},
             )
-            if frames is not None:
+            if recording is not None:
                 jax.debug.callback(
-                    functools.partial(self.host, "frames"),
+                    functools.partial(self.host, "recording"),
                     run,
                     number,
-                    {"frames": frames, "lengths": lengths, "roster": flag},
+                    {"recording": recording, "lengths": lengths, "roster": flag},
                 )
 
         return play
@@ -1853,7 +2447,12 @@ def save_params(path: Path, params: Any, config: Config, update: int, key: np.nd
 
 def load_params(path: Path) -> tuple[Any, Config, int, np.ndarray]:
     payload = flax.serialization.msgpack_restore(Path(path).read_bytes())
-    config = _replaced(Config(), payload["config"])
+    stored = {
+        name: value
+        for name, value in payload["config"].items()
+        if name not in REMOVED_VIDEO_KEYS
+    }
+    config = _replaced(Config(), stored)
     return payload["params"], config, int(payload["update"]), np.asarray(payload["key"])
 
 
@@ -1909,34 +2508,6 @@ def _wandb_run(config: Config, directory: Path, name: str, job_type: str) -> Any
     )
 
 
-NO_HOST_DEVICE = (
-    "videos draw on the CPU backend beside the running program; keep cpu in "
-    "JAX_PLATFORMS (e.g. JAX_PLATFORMS=cuda,cpu) or set videos=false"
-)
-
-
-def _host_device() -> Any | None:
-    try:
-        return jax.devices("cpu")[0]
-    except RuntimeError:
-        return None
-
-
-def _draw(rendering: Any, maps: Array, assets: Any) -> Array:
-    maps = maps.astype(jnp.int32)
-    group = {name: maps[..., index] for index, name in enumerate(FEATURE_MAPS)}
-    return rendering.draw(
-        terrain=group["terrain"],
-        present=group["unit_type"] > 0,
-        owner=group["owner"] - 1,
-        unit_type=group["unit_type"] - 1,
-        pending_kind=group["pending_action_kind"],
-        carried_resources=group["carried_resources"],
-        hit_points=group["hit_points"],
-        assets=assets,
-    )
-
-
 class _Host:
     def __init__(self, config: Config, directory: Path) -> None:
         self.config = config
@@ -1947,13 +2518,10 @@ class _Host:
         self.previous: float | None = None
         self.criterion: float | None = None
         self.printed = 0.0
-        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        self.drawing: list[concurrent.futures.Future[None]] = []
-        self.rendering = _edition_modules(config.edition).rendering
-        self.draw_frames = jax.jit(
-            jax.vmap(functools.partial(_draw, self.rendering), in_axes=(0, None))
-        )
-        self.assets: Any = None
+        self.worker = video_files.Worker() if config.videos else None
+        self.game = _video_game(config)
+        self.look = video_files.Look(*(getattr(config, key) for key in VIDEO_KEYS))
+        self.seat = int(_lane_seats(config)[0])
         self.run: Any = None
         if config.wandb_mode != "disabled":
             self.run = _wandb_run(config, directory, config.run_name, "train")
@@ -1967,7 +2535,9 @@ class _Host:
         elif event == "evaluation":
             self._evaluation(int(update), values)
         else:
-            self.drawing.append(self.pool.submit(self._write, int(update), values))
+            self._hand_over(int(update), values)
+        if self.worker is not None:
+            self._log_answers(self.worker.answers())
 
     def _log(self, update: int, logged: Mapping[str, Any]) -> None:
         if self.run is not None:
@@ -2067,42 +2637,57 @@ class _Host:
             self.close({"stopped_at_criterion": True})
             os._exit(0)
 
-    def _write(self, update: int, values: Mapping[str, Any]) -> None:
+    def _hand_over(self, update: int, values: Mapping[str, Any]) -> None:
+        if self.worker is None:
+            return
         roster = bool(values["roster"])
         opponents = video_opponents(self.config, roster=roster)
-        frames, lengths = np.asarray(values["frames"]), np.asarray(values["lengths"])
-        scope = "videos/roster" if roster else "videos"
-        logged = {}
-        with jax.default_device(_host_device()):
-            if self.assets is None:
-                self.assets = self.rendering.prepare_assets(
-                    _scenario(self.config).bucket
-                )
-            for opponent, game, length in zip(opponents, frames, lengths, strict=True):
-                chosen = jnp.asarray(game[: int(length) + 1 : self.config.video_stride])
-                images = np.asarray(self.draw_frames(chosen, self.assets))
-                name = f"{update:06d}-{'roster-' if roster else ''}{opponent}.gif"
-                path = self.directory / "videos" / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                iio.imwrite(
-                    path,
-                    images,
-                    extension=".gif",
-                    duration=self.config.video_frame_ms,
-                    loop=0,
-                )
-                if self.run is not None:
-                    import wandb
+        directory = self.directory / "videos"
+        directory.mkdir(parents=True, exist_ok=True)
+        clips = tuple(
+            video_files.Video(
+                opponent,
+                int(length),
+                directory
+                / f"{update:06d}-{'roster-' if roster else ''}{opponent}.{self.look.container}",
+            )
+            for opponent, length in zip(opponents, np.asarray(values["lengths"]), strict=True)
+        )
+        self._log_answers(
+            self.worker.submit(
+                values["recording"]._asdict(),
+                update=update,
+                roster=roster,
+                seat=self.seat,
+                game=self.game,
+                look=self.look,
+                videos=clips,
+            )
+        )
 
-                    logged[f"{scope}/{opponent}"] = wandb.Video(
-                        str(path), caption=f"update {update}", format="gif"
-                    )
-        self._log(update, logged)
+    def _log_answers(self, answers: Sequence[video_files.Answer]) -> None:
+        for job, error in answers:
+            scope = "videos/roster" if job.roster else "videos"
+            if error is not None:
+                print(f"warning: no {scope} of update {job.update}: {error}", flush=True)
+            elif self.run is not None:
+                import wandb
+
+                self._log(
+                    job.update,
+                    {
+                        f"{scope}/{video.opponent}": wandb.Video(
+                            str(video.path),
+                            caption=f"update {job.update}",
+                            format=job.look.container,
+                        )
+                        for video in job.videos
+                    },
+                )
 
     def close(self, summary: Mapping[str, Any]) -> None:
-        self.pool.shutdown(wait=True)
-        for future in self.drawing:
-            future.result()
+        if self.worker is not None:
+            self._log_answers(self.worker.close())
         self.file.close()
         if self.run is not None:
             for name, value in summary.items():
@@ -2112,9 +2697,25 @@ class _Host:
             self.run.finish()
 
 
+def _video_game(config: Config) -> video_files.Game:
+    return video_files.Game(
+        EDITIONS[config.edition], config.map, config.utt, config.max_cycles
+    )
+
+
 def train(config: Config) -> Path:
-    if config.videos and config.eval_every and _host_device() is None:
-        raise ConfigError(NO_HOST_DEVICE)
+    draws_videos = config.videos and config.eval_every > 0
+    if draws_videos and (refusal := video_files.encoder_refusal(config.video_container)):
+        raise ConfigError(refusal)
+    check = (
+        video_files.AssetSetCheck(_video_game(config), config.video_asset_set)
+        if draws_videos
+        else None
+    )
+    if jax.default_backend() == "gpu":
+        kernels.only()
+    if check is not None and (refusal := check.refusal()):
+        raise ConfigError(f"video_asset_set={config.video_asset_set!r} is refused: {refusal}")
     if config.eval_every and config.roster_every and not roster_runs():
         print(
             "the roster evaluation runs on CUDA's Kernel path only and is "
@@ -2153,6 +2754,8 @@ def train(config: Config) -> Path:
 
 
 def evaluate_params(path: Path, overrides: Sequence[str] = ()) -> dict[str, Any]:
+    if jax.default_backend() == "gpu":
+        kernels.only()
     params, config, update, key = load_params(path)
     config = override(config, overrides)
     evaluation = Evaluation(config, roster=False, videos=False)

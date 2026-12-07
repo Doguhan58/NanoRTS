@@ -74,15 +74,16 @@ def _banded(cells: Array, occupied: Array, kind: Array, stack: Array, hit_points
         0,
         BAND_WIDTH - 1,
     )
-    lit = jnp.where(
-        row == BAND_ROWS[0],
-        kind[..., None, None] == position + 1,
-        jnp.where(
-            row == BAND_ROWS[1],
-            ((stack[..., None, None] >> position) & 1) != 0,
-            hit_points[..., None, None] > position,
-        ),
+    kind = kind.astype(jnp.int32)
+    kind_bits = jnp.where(
+        (kind >= 1) & (kind <= KIND_WIDTH),
+        1 << jnp.clip(kind - 1, 0, KIND_WIDTH - 1),
+        0,
     )
+    hit_point_bits = (1 << jnp.clip(hit_points.astype(jnp.int32), 0, HIT_POINT_WIDTH)) - 1
+    row_words = jnp.stack([kind_bits, stack.astype(jnp.int32), hit_point_bits], axis=-1)
+    word_of_row = np.clip(sprite_pixel - BAND_ROWS[0], 0, len(BAND_ROWS) - 1)
+    lit = ((row_words[..., word_of_row][..., None] >> position) & 1) != 0
     band = (
         (row >= BAND_ROWS[0])
         & (row <= BAND_ROWS[-1])

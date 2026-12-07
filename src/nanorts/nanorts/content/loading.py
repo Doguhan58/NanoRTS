@@ -141,11 +141,12 @@ def with_unit_type_table(game: GameConfig, utt: UnitTypeTableVersion) -> GameCon
     if utt == game.bucket.utt_identity:
         return game
     table = _supported_table(utt, game.bucket.conflict_strategy)
-    names = tuple(unit.name for unit in table)
-    if names != tuple(unit.name for unit in game.unit_types):
+    table_names = tuple(unit.name for unit in table)
+    scenario_names = tuple(unit.name for unit in game.unit_types)
+    if table_names[: len(scenario_names)] != scenario_names:
         raise ContentError(
-            f"unit type table {utt} declares the types {list(names)}, which "
-            f"are not the scenario's {[unit.name for unit in game.unit_types]}"
+            f"unit type table {utt} declares the types {list(table_names)}, which "
+            f"do not begin with the scenario's {list(scenario_names)}"
         )
     window = (2 * max(unit.attack_range for unit in table) + 1) ** 2
     if window != game.bucket.attack_offset_capacity:
@@ -154,7 +155,10 @@ def with_unit_type_table(game: GameConfig, utt: UnitTypeTableVersion) -> GameCon
             f"offsets, not the scenario's {game.bucket.attack_offset_capacity}"
         )
     bucket = dataclasses.replace(
-        game.bucket, utt_identity=utt, utt_content_hash=content_hash(table)
+        game.bucket,
+        unit_type_capacity=len(table),
+        utt_identity=utt,
+        utt_content_hash=content_hash(table),
     )
     config = dataclasses.replace(game, unit_types=table, bucket=bucket)
     validate(config, bucket)

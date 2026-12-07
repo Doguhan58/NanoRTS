@@ -3,6 +3,7 @@ from __future__ import annotations
 from nanorts.nanorts_classic import observations, rendering
 from nanorts.nanorts_classic.adapters.jaxmarl.layout import JaxMARLLayout, drawing_table
 from nanorts.nanorts_classic.model import GameConfig, State
+from nanorts.nanorts_classic.observations.symbolic import symbolic_pair
 
 Observation = observations.SymbolicObservation | observations.PixelObservation
 
@@ -23,13 +24,15 @@ def observe(state: State, game: GameConfig, *, layout: JaxMARLLayout, assets: re
             for player, agent in enumerate(layout.agents)
         }
     assert isinstance(layout.observation, observations.SymbolicLayout)
-    return {
-        agent: observations.symbolic(
-            game,
-            state,
-            observer=player,
-            partial_observability=layout.partial_observability,
-            dtype=layout.observation.feature_maps_dtype,
+    return dict(
+        zip(
+            layout.agents,
+            symbolic_pair(
+                game,
+                state,
+                partial_observability=layout.partial_observability,
+                dtype=layout.observation.feature_maps_dtype,
+            ),
+            strict=True,
         )
-        for player, agent in enumerate(layout.agents)
-    }
+    )

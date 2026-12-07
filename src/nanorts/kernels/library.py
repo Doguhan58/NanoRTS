@@ -30,6 +30,8 @@ class _Library:
 
 SELECTED: bool = os.environ.get(SWITCH) != "0"
 
+ONLY: bool = os.environ.get(SWITCH) == "only"
+
 
 def loaded() -> tuple[_Library | None, str]:
     with _LOCK:

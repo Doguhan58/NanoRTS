@@ -53,6 +53,8 @@ class JaxMARLLayout:
 
     final_observation: bool
 
+    autoreset: str = "same_step"
+
     @property
     def agents(self) -> tuple[str, ...]:
         return AGENTS
@@ -67,13 +69,14 @@ class JaxMARLLayout:
         return (self.bucket.per_player_capacity, width)
 
 
-def prepare(game: GameConfig, *, surface: str = "symbolic", partial_observability: bool = False, assets: rendering.RenderAssets | None = None, feature_dtype: DTypeLike | None = None, mask_form: str = "rows", reward_components: bool = False, final_observation: bool = True) -> JaxMARLLayout:
+def prepare(game: GameConfig, *, surface: str = "symbolic", partial_observability: bool = False, assets: rendering.RenderAssets | None = None, feature_dtype: DTypeLike | None = None, mask_form: str = "rows", reward_components: bool = False, final_observation: bool = True, autoreset: str = "same_step") -> JaxMARLLayout:
     _refuse_unknown_surface(surface)
     _refuse_assets("jaxmarl.prepare", surface, assets)
     _refuse_feature_dtype_without_feature_map(surface, feature_dtype)
     factors.refuse_mask_form("jaxmarl.prepare", mask_form, game.bucket)
     _refuse_program_flag("reward_components", reward_components)
     _refuse_program_flag("final_observation", final_observation)
+    lifecycle.refuse_autoreset("jaxmarl.prepare", autoreset, final_observation)
     layout = _observation_layout(
         game, surface, assets, partial_observability, feature_dtype
     )
@@ -91,6 +94,7 @@ def prepare(game: GameConfig, *, surface: str = "symbolic", partial_observabilit
         mask_form=mask_form,
         reward_components=reward_components,
         final_observation=final_observation,
+        autoreset=autoreset,
     )
 
 

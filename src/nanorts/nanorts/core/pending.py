@@ -6,6 +6,7 @@ from typing import Any, Final
 import jax.numpy as jnp
 from jax import Array, lax
 
+from nanorts.nanorts.core import residue
 from nanorts.nanorts.model import (
     ABSENT,
     KIND_ABSENT,
@@ -25,12 +26,19 @@ _PENDING_FIELDS: Final[tuple[str, ...]] = tuple(
 _RANKS_LAST = jnp.iinfo(jnp.int32).max
 
 
-def ranking(state: State, slots: Array, issued: Array) -> Array:
+def ranking(state: State, slots: Array, issued: Array) -> tuple[Array, Array]:
     neutral_count = state.pending_order.shape[0] - slots.shape[0]
     keys = _owned_pending_order_after_appends(state, slots, issued, neutral_count)
-    owned_ranking = _ascending_positions(keys)
-    return jnp.concatenate(
-        [jnp.arange(neutral_count, dtype=jnp.int32), neutral_count + owned_ranking]
+    owned_ranking = lax.platform_dependent(
+        keys,
+        cpu=residue.ascending_positions_packed,
+        default=residue.ascending_positions,
+    )
+    return (
+        jnp.concatenate(
+            [jnp.arange(neutral_count, dtype=jnp.int32), neutral_count + owned_ranking]
+        ),
+        keys,
     )
 
 
@@ -56,15 +64,8 @@ def batch_order(state: State, acting: Array, game: GameConfig) -> tuple[Array, A
     neutral_count = game.bucket.neutral_capacity
     acting_owned = acting[neutral_count:]
     keys = jnp.where(acting_owned, state.pending_order[neutral_count:], _RANKS_LAST)
-    member_order = _ascending_positions(keys)
+    member_order = residue.ascending_positions(keys)
     return neutral_count + member_order, jnp.sum(acting_owned.astype(jnp.int32))
-
-
-def _ascending_positions(keys: Array) -> Array:
-    _, positions = lax.sort(
-        (keys, jnp.arange(keys.shape[0], dtype=jnp.int32)), num_keys=2, is_stable=False
-    )
-    return positions
 
 
 def clear(state: State, removed: Array, game: GameConfig) -> State:

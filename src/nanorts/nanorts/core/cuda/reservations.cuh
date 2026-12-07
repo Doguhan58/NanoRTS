@@ -82,15 +82,13 @@ __device__ void cancel_pending_action(const LaneState<Slot, Cell>& state, int32_
 }
 
 template <typename Slot, typename Cell, typename PendingClaimOf>
-__device__ Resolved resolve(const LaneState<Slot, Cell>& state, const Extents& size, const Slot* entries, int32_t count, Strategy strategy, draws::Key root, const RequestedAction& request, PendingClaimOf pending_claim_of) {
+__device__ Resolved resolve(const LaneState<Slot, Cell>& state, const Extents& size, const Slot* entries, int32_t count, Strategy strategy, draws::Key root, int32_t time, int32_t& alternating_count, const RequestedAction& request, PendingClaimOf pending_claim_of) {
     if (!may_conflict(request.reservation)) {
         return Resolved{request.kind, request.none_duration, 0};
     }
 
     const int lane = threadIdx.x % 32;
     const unsigned lanes_below_mask = (1u << lane) - 1u;
-    const int32_t time = *state.time;
-    const int32_t alternating_count = *state.alternating_conflict_count;
     int32_t same_cycle_conflicts = 0;
     bool any_cross_cycle = false;
     int32_t request_duration_cap = kNoCap;
@@ -156,8 +154,8 @@ __device__ Resolved resolve(const LaneState<Slot, Cell>& state, const Extents& s
     const bool request_cancelled = any_cross_cycle || request_duration_cap != kNoCap;
     const int32_t final_request_duration = any_cross_cycle ? kCrossCycleNoneDuration : min(request.duration, request_duration_cap);
 
-    if (strategy == kCancelAlternating && lane == 0) {
-        *state.alternating_conflict_count = wrapping_add(alternating_count, same_cycle_conflicts);
+    if (strategy == kCancelAlternating) {
+        alternating_count = wrapping_add(alternating_count, same_cycle_conflicts);
     }
 
     return Resolved{

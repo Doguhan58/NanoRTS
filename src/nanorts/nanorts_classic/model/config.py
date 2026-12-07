@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Self, overload
+import math
+from typing import Final, Self, overload
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +14,8 @@ from nanorts.nanorts_classic.model.errors import ModelError
 from nanorts.nanorts_classic.model.leaf import FIELD, SCALAR, leaf, nested, static
 from nanorts.nanorts_classic.model.state import State
 from nanorts.nanorts_classic.model.unit_types import UnitType, content_hash, host_arrays
+
+_SIGHT_RADIUS_LIMIT: Final = math.isqrt(np.iinfo(np.int32).max)
 
 
 class _Column:
@@ -120,3 +123,10 @@ class GameConfig:
                 f"GameConfig.unit_types hashes to {digest}, not the Bucket's "
                 f"utt_content_hash {self.bucket.utt_content_hash}"
             )
+        for unit in table:
+            if abs(unit.sight_radius) > _SIGHT_RADIUS_LIMIT:
+                raise ModelError(
+                    f"GameConfig.unit_types gives {unit.name} sight_radius "
+                    f"{unit.sight_radius}, expected at most {_SIGHT_RADIUS_LIMIT} "
+                    "in magnitude"
+                )

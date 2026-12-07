@@ -57,7 +57,7 @@ def first_in_unit_order(chosen: Array, units: Units) -> Array:
     return chosen & (jnp.arange(chosen.shape[0]) == first)
 
 
-def _attack_nearest(actions: AbstractActions, units: Units, attackers: Array, last: Array | bool, enemy: Closest) -> AbstractActions:
+def attack_nearest(actions: AbstractActions, units: Units, attackers: Array, last: Array | bool, enemy: Closest) -> AbstractActions:
     return abstraction.put(
         actions,
         units,
@@ -80,7 +80,7 @@ def available_melee(units: Units, game: GameConfig) -> Array:
 
 def _melee_units_attack(actions: AbstractActions, units: Units, game: GameConfig, enemy: Closest) -> AbstractActions:
     melee = available_melee(units, game)
-    return _attack_nearest(actions, units, melee, False, enemy)
+    return attack_nearest(actions, units, melee, False, enemy)
 
 
 def train_workers(actions: AbstractActions, units: Units, game: GameConfig, resources: Array) -> AbstractActions:
@@ -219,7 +219,7 @@ def _rushing_workers(actions: AbstractActions, units: Units, state: State, game:
     harvester = first_in_unit_order(workers & ~builder, units)
     actions, idle_harvester = _harvest(actions, units, state, game, player, harvester)
     free = (workers & ~builder & ~harvester) | idle_harvester
-    return _attack_nearest(actions, units, free, idle_harvester, enemy)
+    return attack_nearest(actions, units, free, idle_harvester, enemy)
 
 
 def worker_rush(actions: AbstractActions, state: State, game: GameConfig, player: Array | int) -> AbstractActions:
@@ -234,7 +234,7 @@ def worker_rush(actions: AbstractActions, state: State, game: GameConfig, player
 def _workers_behavior(actions: AbstractActions, units: Units, state: State, game: GameConfig, player: Array | int, enemy: Closest) -> AbstractActions:
     actions, free = build_base_and_barracks(actions, units, state, game, player)
     actions, idle = _harvest(actions, units, state, game, player, free)
-    return _attack_nearest(actions, units, idle, False, enemy)
+    return attack_nearest(actions, units, idle, False, enemy)
 
 
 def barracks_rush(actions: AbstractActions, state: State, game: GameConfig, player: Array | int, trained_type: int) -> AbstractActions:

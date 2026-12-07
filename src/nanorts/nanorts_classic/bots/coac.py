@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Final, NamedTuple
 
 import jax
@@ -94,10 +94,16 @@ _KINDS: Final[frozenset[int]] = frozenset(
     )
 )
 _TARGET: Final[str] = "nanorts_classic_coac_act"
-_BYTES_PER_CELL: Final[int] = 8
-_LANE_BYTES: Final[int] = 1024
+_BYTES_PER_CELL: Final[int] = 4
+_LANE_BYTES_PER_THREAD: Final[int] = 4
 _BYTES_PER_SLOT: Final[int] = 86
 _BYTES_PER_ENTITY: Final[int] = 20
+_MAX_SIDE: Final[int] = 255
+_MAX_CELLS: Final[int] = 2**15 - 1
+_BIG_THREADS: Final[int] = 768
+_MAX_ENTITIES: Final[int] = 2**15 - 1
+_ROW_ALIGNMENT: Final[int] = 16
+_ORDER_SCRATCH: Final[jax.ShapeDtypeStruct] = jax.ShapeDtypeStruct((2,), jnp.int32)
 _TURN_COLUMNS: Final[tuple[str, ...]] = (
     "unit_attack_damage",
     "unit_attack_time",
@@ -891,7 +897,11 @@ def _bases_action(seen: _Seen, cycle: _Cycle, game: GameConfig) -> _Cycle:
 
 
 def _turn(draws: Array, memory: Memory, state: State, game: GameConfig, player: Array | int) -> tuple[Memory, Commands, Array]:
-    if not _fits(game.bucket):
+    if _fits(game.bucket):
+        kernel = _turn_by_kernel
+    elif _fits_wide(game.bucket):
+        kernel = _turn_by_wide_kernel
+    else:
         return _turn_by_program(draws, memory, state, game, player)
     return kernels.dispatch(
         draws,
@@ -899,23 +909,58 @@ def _turn(draws: Array, memory: Memory, state: State, game: GameConfig, player: 
         state,
         game,
         player,
-        kernel=_turn_by_kernel,
+        kernel=kernel,
         program=_turn_by_program,
     )
 
 
+def _lane_bytes(bucket: BucketSpec) -> int:
+    return _LANE_BYTES_PER_THREAD * whole_act.instance_threads(bucket, _BIG_THREADS)
+
+
 def _fits(bucket: BucketSpec) -> bool:
-    return whole_act.fits(
-        bucket,
-        bytes_per_cell=_BYTES_PER_CELL,
-        lane_bytes=_LANE_BYTES,
-        bytes_per_slot=_BYTES_PER_SLOT,
-        bytes_per_entity=_BYTES_PER_ENTITY,
+    return (
+        bucket.width <= _MAX_SIDE
+        and bucket.height <= _MAX_SIDE
+        and bucket.cell_count <= _MAX_CELLS
+        and whole_act.fits(
+            bucket,
+            bytes_per_cell=_BYTES_PER_CELL,
+            lane_bytes=_lane_bytes(bucket),
+            bytes_per_slot=_BYTES_PER_SLOT,
+            bytes_per_entity=_BYTES_PER_ENTITY,
+            max_threads=_BIG_THREADS,
+        )
     )
 
 
-def _turn_by_kernel(draws: Array, memory: Memory, state: State, game: GameConfig, player: Array | int) -> tuple[Memory, Commands, Array]:
-    memory, commands, (drew,) = whole_act.call(
+def _fits_wide(bucket: BucketSpec) -> bool:
+    return (
+        bucket.width <= _MAX_SIDE
+        and bucket.height <= _MAX_SIDE
+        and bucket.cell_count <= _MAX_CELLS
+        and bucket.entity_capacity <= _MAX_ENTITIES
+        and whole_act.fits(
+            bucket,
+            bytes_per_cell=_BYTES_PER_CELL,
+            lane_bytes=_LANE_BYTES_PER_THREAD * _BIG_THREADS,
+            bytes_per_slot=0,
+            max_threads=_BIG_THREADS,
+        )
+    )
+
+
+def _row_bytes(bucket: BucketSpec) -> int:
+    rows = _BYTES_PER_SLOT * bucket.per_player_capacity + _BYTES_PER_ENTITY * bucket.entity_capacity
+    return -(-rows // _ROW_ALIGNMENT) * _ROW_ALIGNMENT
+
+
+def _turn_by_wide_kernel(draws: Array, memory: Memory, state: State, game: GameConfig, player: Array | int) -> tuple[Memory, Commands, Array]:
+    return _turn_by_kernel(draws, memory, state, game, player, scratch=[jax.ShapeDtypeStruct((_row_bytes(game.bucket),), jnp.uint8), _ORDER_SCRATCH])
+
+
+def _turn_by_kernel(draws: Array, memory: Memory, state: State, game: GameConfig, player: Array | int, scratch: Sequence[jax.ShapeDtypeStruct] = ()) -> tuple[Memory, Commands, Array]:
+    memory, commands, (drew, *_) = whole_act.call(
         _TARGET,
         memory,
         state,
@@ -930,7 +975,7 @@ def _turn_by_kernel(draws: Array, memory: Memory, state: State, game: GameConfig
             whole_act.unit_table(game, _TURN_COLUMNS),
             draws,
         ],
-        results=[jax.ShapeDtypeStruct((game.bucket.per_player_capacity,), jnp.bool_)],
+        results=[jax.ShapeDtypeStruct((game.bucket.per_player_capacity,), jnp.bool_), *scratch],
     )
     return memory, commands, drew
 

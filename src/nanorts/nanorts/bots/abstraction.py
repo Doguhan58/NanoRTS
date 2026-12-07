@@ -23,10 +23,13 @@ from nanorts.nanorts.model import (
     KIND_PRODUCE,
     KIND_RETURN,
     PLAYER_COUNT,
+    TABLES,
     BucketSpec,
     Commands,
     GameConfig,
+    ModelError,
     State,
+    UnitTypeTableVersion,
     empty,
 )
 
@@ -192,6 +195,25 @@ def put_one(actions: AbstractActions, units: Units, chosen: Array, kind: Array |
     )
     return written._replace(
         next_order=actions.next_order + jnp.sum(fresh, dtype=jnp.int32)
+    )
+
+
+def forget(actions: AbstractActions, units: Units, chosen: Array) -> AbstractActions:
+    known = chosen & (actions.unit_birth == units.birth)
+    return actions._replace(kind=jnp.where(known, _NO_ACTION, actions.kind))
+
+
+def require_table(game: GameConfig, bot_name: str, version: UnitTypeTableVersion) -> None:
+    names = tuple(unit.name for unit in TABLES[version])
+    if tuple(unit.name for unit in game.unit_types) == names:
+        return
+    named = next(
+        (str(known) for known, table in TABLES.items() if table == game.unit_types),
+        f"{len(game.unit_types)}-type",
+    )
+    raise ModelError(
+        f"{bot_name} refuses the {named} unit-type table: it plays only {version}, "
+        f"whose types are {list(names)}"
     )
 
 
@@ -854,7 +876,7 @@ _DecideStage = Callable[[_Ordered], _Decided]
 
 def _decide(ordered: _Ordered, bucket: BucketSpec) -> _Decided:
     kernel, program = _decide_stages(bucket)
-    if bucket.cell_count > _CHAIN_CELLS:
+    if not pathfinding.fits_kernel(bucket):
         return program(ordered)
     return kernels.dispatch(ordered, kernel=kernel, program=program)
 
@@ -965,12 +987,6 @@ def _walk_step(walk: _Walk, entry: _Plan, path: pathfinding.Path, ordered: _Pass
 
 
 _CHAIN_TARGET = "nanorts_astar_chain"
-
-_SHARED_BYTES = 48 * 1024
-
-_CHAIN_BYTES_PER_CELL = 8
-
-_CHAIN_CELLS = _SHARED_BYTES // _CHAIN_BYTES_PER_CELL
 
 _KEEP_RULE_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("kind", "kind"),

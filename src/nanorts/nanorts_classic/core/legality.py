@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
+import operator
+from collections.abc import Callable, Sequence
 from typing import Final
 
 import jax
@@ -10,7 +11,7 @@ import numpy as np
 from jax import Array, lax
 
 from nanorts import kernels
-from nanorts.nanorts_classic.core import kinds, unit_tables
+from nanorts.nanorts_classic.core import kinds, unit_tables, window
 from nanorts.nanorts_classic.model import (
     ACTION_KIND_COUNT,
     DIRECTION_COUNT,
@@ -24,19 +25,40 @@ from nanorts.nanorts_classic.model import (
 
 _ROWS_KERNEL = "nanorts_classic_legality"
 _WORDS_KERNEL = "nanorts_classic_legality_words"
+_MASK_KERNEL = "nanorts_classic_legality_mask"
+_WORDS_GROUPS_KERNEL = "nanorts_classic_legality_words_groups"
 
 _BITS_PER_WORD = 32
 _WORDS_PER_ROW = 3
+_EXTENT_RESULT = jax.ShapeDtypeStruct((PLAYER_COUNT,), jnp.int32)
 
 
 def derive(state: State, game: GameConfig) -> Legality:
     bucket = game.bucket
+    available = _available(state, bucket)
+    if _derives_on_window(bucket):
+        words = window.on_live_slots(_words_below, state, game)
+        factors = _factors_from_rows(_unpack_words(words), bucket)
+    else:
+        factors = _factors_below(bucket.per_player_capacity, state, game)
+    return Legality(available=available, **factors)
+
+
+def _derives_on_window(bucket: BucketSpec) -> bool:
+    return (
+        not kernels.selected()
+        and _rows_fit_words(bucket)
+        and window.narrows_rows(bucket)
+    )
+
+
+def _factors_below(rung: int, state: State, game: GameConfig) -> dict[str, Array]:
+    bucket = game.bucket
 
     def owned(field: Array) -> Array:
-        return _owned(field, bucket)
+        return _owned(field, bucket)[:, :rung]
 
     active = owned(state.active)
-    available = _available(active, owned(state.pending_kind))
     actor_type = jnp.clip(owned(state.unit_type), 0, bucket.unit_type_capacity - 1)
     owner, carried, cell = map(
         owned, (state.owner, state.carried_resources, state.cell)
@@ -61,15 +83,30 @@ def derive(state: State, game: GameConfig) -> Legality:
         kind_bit, kind_factors = action_kind.legality(grid)
         kind_bits.append(kind_bit)
         factors |= kind_factors
-    return Legality(available=available, kind=jnp.stack(kind_bits, axis=-1), **factors)
+    return {"kind": jnp.stack(kind_bits, axis=-1), **factors}
+
+
+def _words_below(rung: int, state: State, game: GameConfig) -> Array:
+    factors = _factors_below(rung, state, game)
+    bits = [
+        factors[name][..., column]
+        for name, width in _factor_widths(game.bucket).items()
+        for column in range(width)
+    ]
+    zero_word = jnp.zeros(factors["kind"].shape[:-1], jnp.uint32)
+    return jnp.stack(
+        [
+            _packed_word(bits[first : first + _BITS_PER_WORD], zero_word)
+            for first in range(0, _WORDS_PER_ROW * _BITS_PER_WORD, _BITS_PER_WORD)
+        ],
+        axis=-1,
+    )
 
 
 def _derive_on_device(state: State, game: GameConfig, *, stored: str) -> Legality:
     bucket = game.bucket
     rows = _kernel_rows(state, game, stored)
-    available = _available(
-        _owned(state.active, bucket), _owned(state.pending_kind, bucket)
-    )
+    available = _available(state, bucket)
     return Legality(available=available, **_factors_from_rows(rows, bucket))
 
 
@@ -83,17 +120,18 @@ def _kernel_rows(state: State, game: GameConfig, stored: str) -> Array:
     bucket = game.bucket
     if stored == "words" and _rows_fit_words(bucket):
         return _unpack_words(_kernel_words(state, game))
-    (rows,) = kernels.call(
+    rows, extent = kernels.call(
         _ROWS_KERNEL,
         _kernel_operands(state, game),
         [
             jax.ShapeDtypeStruct(
                 (PLAYER_COUNT, bucket.per_player_capacity, _row_width(bucket)),
                 jnp.bool_,
-            )
+            ),
+            _EXTENT_RESULT,
         ],
     )
-    return rows
+    return _below_extent(rows, extent)
 
 
 def _kernel_words(state: State, game: GameConfig) -> Array:
@@ -109,6 +147,104 @@ def _kernel_words(state: State, game: GameConfig) -> Array:
         attributes={"offsets": bucket.attack_offset_capacity},
     )
     return words
+
+
+def words_together(games: Sequence[GameConfig]) -> bool:
+    return (
+        kernels.selected()
+        and len(games) > 1
+        and len({game.bucket for game in games}) == 1
+        and _rows_fit_words(games[0].bucket)
+    )
+
+
+def legal_words_groups(requests: Sequence[tuple[State, GameConfig]]) -> list[Legality]:
+    return kernels.dispatch(
+        list(requests), kernel=_words_in_groups, program=_words_apart
+    )
+
+
+def _words_apart(requests: list[tuple[State, GameConfig]]) -> list[Legality]:
+    return [
+        jax.vmap(functools.partial(derive, game=game))(state)
+        for state, game in requests
+    ]
+
+
+def _words_in_groups(requests: list[tuple[State, GameConfig]]) -> list[Legality]:
+    if not words_together([game for _, game in requests]):
+        return [
+            jax.vmap(functools.partial(_derive_on_device, game=game, stored="words"))(
+                state
+            )
+            for state, game in requests
+        ]
+    bucket = requests[0][1].bucket
+    operands: list[Array] = []
+    results: list[jax.ShapeDtypeStruct] = []
+    for state, game in requests:
+        operands.extend(
+            [
+                state.birth,
+                state.unit_type,
+                state.owner,
+                state.carried_resources,
+                state.cell,
+                state.entity_at,
+                state.player_resources,
+                game.terrain[None],
+                jnp.asarray(unit_tables.unit_table(game))[None],
+            ]
+        )
+        results.append(
+            jax.ShapeDtypeStruct(
+                (
+                    state.time.shape[0],
+                    PLAYER_COUNT,
+                    bucket.per_player_capacity,
+                    _WORDS_PER_ROW,
+                ),
+                jnp.uint32,
+            )
+        )
+    words = jax.ffi.ffi_call(
+        _WORDS_GROUPS_KERNEL, results, vmap_method="sequential"
+    )(
+        *operands,
+        build_id=kernels.build_id(),
+        offsets=bucket.attack_offset_capacity,
+    )
+    return [
+        jax.vmap(functools.partial(_legality_of_words, bucket=bucket))(state, grid)
+        for (state, _), grid in zip(requests, words, strict=True)
+    ]
+
+
+def _legality_of_words(state: State, words: Array, bucket: BucketSpec) -> Legality:
+    return Legality(
+        available=_available(state, bucket),
+        **_factors_from_rows(_unpack_words(words), bucket),
+    )
+
+
+def packed_mask_on_device(state: State, game: GameConfig) -> Array:
+    bucket = game.bucket
+    (words,) = kernels.call(
+        _MASK_KERNEL,
+        [*_kernel_operands(state, game), state.pending_kind],
+        [
+            jax.ShapeDtypeStruct(
+                (PLAYER_COUNT, bucket.per_player_capacity, _WORDS_PER_ROW), jnp.uint32
+            )
+        ],
+        attributes={"offsets": bucket.attack_offset_capacity},
+    )
+    return words
+
+
+def _below_extent(rows: Array, extent: Array) -> Array:
+    live = lax.iota(jnp.int32, rows.shape[1])[None, :, None] < extent[:, None, None]
+    return jnp.where(live, rows, jnp.zeros((), rows.dtype))
 
 
 def _kernel_operands(state: State, game: GameConfig) -> list[Array]:
@@ -145,6 +281,14 @@ def _rows_fit_words(bucket: BucketSpec) -> bool:
     return _row_width(bucket) <= _WORDS_PER_ROW * _BITS_PER_WORD
 
 
+def _packed_word(bits: list[Array], zero_word: Array) -> Array:
+    return functools.reduce(
+        operator.or_,
+        (bit.astype(jnp.uint32) << shift for shift, bit in enumerate(bits)),
+        zero_word,
+    )
+
+
 def _unpack_words(words: Array) -> Array:
     shifts = lax.iota(jnp.uint32, _BITS_PER_WORD)
     bits = ((words[..., None] >> shifts) & 1) != 0
@@ -166,5 +310,7 @@ def _owned(field: Array, bucket: BucketSpec) -> Array:
     )
 
 
-def _available(active: Array, pending_kind: Array) -> Array:
-    return active & (pending_kind == KIND_ABSENT)
+def _available(state: State, bucket: BucketSpec) -> Array:
+    return _owned(state.active, bucket) & (
+        _owned(state.pending_kind, bucket) == KIND_ABSENT
+    )

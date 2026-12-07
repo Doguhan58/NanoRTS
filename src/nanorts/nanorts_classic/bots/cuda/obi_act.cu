@@ -12,12 +12,14 @@ using nanorts::classic::whole_act::Extents;
 using nanorts::classic::whole_act::Lanes;
 using nanorts::classic::whole_act::StateRows;
 
-constexpr int64_t kBytesPerCell = 8;
-constexpr int64_t kBytesPerBoardWord = 68;
+constexpr int64_t kBytesPerCell = 6;
+constexpr int64_t kBytesPerBoardWord = 72;
 constexpr int64_t kLaneBytes = 16;
 constexpr int64_t kBytesPerCandidate = 11;
 constexpr int64_t kBytesPerType = 4;
 constexpr int64_t kBytesPerSlot = 31;
+constexpr int64_t kSlotFactsBytesPerBoardWord = 56;
+constexpr int64_t kSlotFactsBytesPerSlot = 55;
 
 constexpr int32_t kAbsent = -1;
 constexpr int32_t kLast = 2147483647;
@@ -75,6 +77,7 @@ constexpr int32_t kHarvestColumn = kMoveColumn + kDirections;
 constexpr int32_t kReturnColumn = kHarvestColumn + kDirections;
 constexpr int32_t kProduceDirectionColumn = kReturnColumn + kDirections;
 constexpr int32_t kProduceTypeColumn = kProduceDirectionColumn + kDirections;
+constexpr int32_t kMaskWords = 3;
 
 constexpr int kOffsetAxes = 2;
 
@@ -99,12 +102,15 @@ __host__ __device__ constexpr int32_t board_words(int64_t cells) {
     return static_cast<int32_t>((cells + kWordBits - 1) / kWordBits);
 }
 
+template <bool SlotFacts>
 constexpr int64_t shared_bytes(int64_t cells, int64_t capacity, int64_t candidates, int64_t types) {
-    return kBytesPerCell * cells + kBytesPerBoardWord * board_words(cells) + kLaneBytes + kBytesPerCandidate * candidates + kBytesPerType * types + kBytesPerSlot * capacity;
+    const int64_t facts = SlotFacts ? kSlotFactsBytesPerBoardWord * board_words(cells) + kSlotFactsBytesPerSlot * capacity : kBytesPerCell * cells + kBytesPerBoardWord * board_words(cells) + kBytesPerSlot * capacity;
+    return facts + kLaneBytes + kBytesPerCandidate * candidates + kBytesPerType * types;
 }
 
 struct Window {
     int32_t words;
+    int32_t attack_column;
     int32_t offsets;
     int32_t candidates;
 };
@@ -140,7 +146,6 @@ struct Facts {
 };
 
 static_assert(sizeof(Facts) <= kLaneBytes, "the lane's facts outgrew their bytes");
-static_assert(nanorts::classic::whole_act::kSharedOptInLimit / kBytesPerCell < kLargestFact, "a cell's fact outgrew int16");
 
 struct Shared {
     Facts* facts;
@@ -154,25 +159,27 @@ struct Shared {
     int32_t* score;
     int32_t* list_position;
     int32_t* unaffordable;
+    uint32_t* queried;
     uint32_t* frontier;
     uint32_t* reached;
     uint32_t* touched;
     uint32_t* passable;
+    uint32_t* open;
     uint32_t* not_first;
     uint32_t* not_last;
+    uint32_t* occupied;
     int16_t* fact;
     int16_t* rewrite;
     int8_t* unit_type;
     int8_t* scored_as;
     uint8_t* slot;
-    uint8_t* around;
     uint8_t* candidate;
 
+    template <bool SlotFacts>
     __device__ static Shared carve(uint64_t* shared, const Extents& size, const Window& window) {
         const int32_t capacity = size.capacity;
-        const int32_t cells = size.cells;
         const int32_t candidates = window.candidates;
-        const int32_t words = board_words(cells);
+        const int32_t words = board_words(size.cells);
         Shared carved;
         char* const base = reinterpret_cast<char*>(shared);
         carved.facts = reinterpret_cast<Facts*>(base);
@@ -186,19 +193,29 @@ struct Shared {
         carved.score = carved.order + capacity;
         carved.list_position = carved.score + candidates;
         carved.unaffordable = carved.list_position + candidates;
-        carved.frontier = reinterpret_cast<uint32_t*>(carved.unaffordable + size.types);
-        carved.reached = carved.frontier + 2 * kFields * words;
-        carved.touched = carved.reached + kFields * words;
-        carved.passable = carved.touched + kFields * words;
-        carved.not_first = carved.passable + kFields * words;
+
+        if constexpr (SlotFacts) {
+            carved.queried = reinterpret_cast<uint32_t*>(carved.unaffordable + size.types);
+            carved.frontier = carved.queried + words;
+            carved.reached = carved.frontier + 2 * kFields * words;
+            carved.open = carved.reached + kFields * words;
+            carved.not_first = carved.open + words;
+        } else {
+            carved.frontier = reinterpret_cast<uint32_t*>(carved.unaffordable + size.types);
+            carved.reached = carved.frontier + 2 * kFields * words;
+            carved.touched = carved.reached + kFields * words;
+            carved.passable = carved.touched + kFields * words;
+            carved.not_first = carved.passable + kFields * words;
+        }
+
         carved.not_last = carved.not_first + words;
-        carved.fact = reinterpret_cast<int16_t*>(carved.not_last + words);
-        carved.rewrite = carved.fact + kFields * cells;
+        carved.occupied = carved.not_last + words;
+        carved.fact = reinterpret_cast<int16_t*>(carved.occupied + words);
+        carved.rewrite = carved.fact + kFields * (SlotFacts ? kDirections * capacity : size.cells);
         carved.unit_type = reinterpret_cast<int8_t*>(carved.rewrite + candidates);
         carved.scored_as = carved.unit_type + capacity;
         carved.slot = reinterpret_cast<uint8_t*>(carved.scored_as + capacity);
-        carved.around = carved.slot + capacity;
-        carved.candidate = carved.around + 2 * cells;
+        carved.candidate = carved.slot + capacity;
         return carved;
     }
 };
@@ -224,6 +241,10 @@ __device__ int32_t floor_mod(int32_t value, int32_t divisor) {
     return value - floor_div(value, divisor) * divisor;
 }
 
+__device__ int32_t opposite(int32_t direction) {
+    return (direction + kDirections / 2) % kDirections;
+}
+
 __device__ int32_t step_x(int32_t direction) {
     const int32_t known = clip(direction, 0, kDirections - 1);
     return known == 1 ? 1 : known == 3 ? -1 : 0;
@@ -239,6 +260,14 @@ __device__ int32_t stepped(int32_t column, int32_t row, int32_t direction, const
     const int32_t y = row + step_y(direction);
     on_board = x >= 0 && x < size.width && y >= 0 && y < size.height;
     return clip(y * size.width + x, 0, size.cells - 1);
+}
+
+__device__ int32_t fact_row(int32_t local, int32_t direction) {
+    return (local * kDirections + direction) * kFields;
+}
+
+__device__ int16_t unreached(const Extents& size) {
+    return static_cast<int16_t>(size.cells + 1);
 }
 
 __device__ int32_t window_target(int32_t column, int32_t row, const int32_t* offset, const Extents& size) {
@@ -392,6 +421,10 @@ struct Lane {
         return size.neutral + own * size.capacity + local;
     }
 
+    __device__ int32_t own_local(int32_t slot) const {
+        return slot - own_slot(0);
+    }
+
     __device__ bool available(int32_t local) const {
         const int32_t slot = own_slot(local);
         return birth[slot] != kAbsent && pending_kind[slot] == kKindAbsent;
@@ -410,7 +443,7 @@ struct Lane {
 
         switch (candidate.kind) {
             case kKindAttack:
-                return is_set(words, kProduceTypeColumn + size.types + candidate.offset);
+                return is_set(words, window.attack_column + candidate.offset);
             case kKindHarvest:
                 return is_set(words, kHarvestColumn + candidate.direction);
             case kKindReturn:
@@ -425,22 +458,24 @@ struct Lane {
     }
 };
 
-template <typename Slot, typename Cell>
-__device__ uint8_t units_around(const Lane<Slot, Cell>& lane, int32_t cell, int radius) {
-    const int32_t x = cell % lane.size.width;
-    const int32_t y = cell / lane.size.width;
-    uint8_t count = 0;
+__device__ int32_t occupied_around(const Shared& shared, int32_t cell, int radius, const Extents& size) {
+    const int32_t x = cell % size.width;
+    const int32_t y = cell / size.width;
+    const int32_t left = max(0, x - radius);
+    const int32_t span = min(size.width - 1, x + radius) - left + 1;
+    const uint32_t span_bits = (1u << span) - 1u;
+    int32_t count = 0;
 
-    for (int32_t row = max(0, y - radius); row <= min(lane.size.height - 1, y + radius); ++row) {
-        for (int32_t column = max(0, x - radius); column <= min(lane.size.width - 1, x + radius); ++column) {
-            count += static_cast<int32_t>(lane.entity_at[row * lane.size.width + column]) != kAbsent;
-        }
+    for (int32_t row = max(0, y - radius); row <= min(size.height - 1, y + radius); ++row) {
+        const int32_t start = row * size.width + left;
+        const uint32_t bits = __funnelshift_r(shared.occupied[start / kWordBits], shared.occupied[(start + span - 1) / kWordBits], start % kWordBits);
+        count += __popc(bits & span_bits);
     }
 
     return count;
 }
 
-template <typename Slot, typename Cell>
+template <bool SlotFacts, typename Slot, typename Cell>
 __device__ void read_slots(const Lane<Slot, Cell>& lane, const Inputs<Slot, Cell>& in, const Shared& shared, int64_t lane_index) {
     const Extents& size = lane.size;
 
@@ -450,6 +485,12 @@ __device__ void read_slots(const Lane<Slot, Cell>& lane, const Inputs<Slot, Cell
 
     for (int32_t word = threadIdx.x; word < kFields * board_words(size.cells); word += blockDim.x) {
         shared.frontier[word] = 0u;
+    }
+
+    if constexpr (SlotFacts) {
+        for (int32_t word = threadIdx.x; word < board_words(size.cells); word += blockDim.x) {
+            shared.queried[word] = 0u;
+        }
     }
 
     const int32_t local = threadIdx.x;
@@ -483,16 +524,6 @@ __device__ void read_slots(const Lane<Slot, Cell>& lane, const Inputs<Slot, Cell
 }
 
 template <typename Slot, typename Cell>
-__device__ void count_sites(const Lane<Slot, Cell>& lane, const Shared& shared) {
-    const Extents& size = lane.size;
-
-    for (int32_t cell = threadIdx.x; cell < size.cells; cell += blockDim.x) {
-        shared.around[cell] = units_around(lane, cell, kBuildSiteRadius);
-        shared.around[size.cells + cell] = units_around(lane, cell, kBaseSiteRadius);
-    }
-}
-
-template <typename Slot, typename Cell>
 __device__ void keep_jobs(const Lane<Slot, Cell>& lane, const Inputs<Slot, Cell>& in, const Outputs& out, int64_t lane_index) {
     const int32_t local = threadIdx.x;
 
@@ -507,7 +538,26 @@ __device__ void mark_target(const Shared& shared, int field, int32_t cell, int32
     atomicOr(&shared.frontier[field * board_words(cells) + cell / kWordBits], 1u << (cell % kWordBits));
 }
 
-template <typename Slot, typename Cell>
+__device__ void mark_queries(const Shared& shared, int32_t local, const Extents& size) {
+    const int32_t cell = shared.cell[local];
+    const int32_t x = floor_mod(cell, size.width);
+    const int32_t y = floor_div(cell, size.width);
+
+    for (int32_t direction = 0; direction < kDirections; ++direction) {
+        bool on_board = false;
+        const int32_t queried = stepped(x, y, direction, size, on_board);
+
+        if (on_board) {
+            atomicOr(&shared.queried[queried / kWordBits], 1u << (queried % kWordBits));
+        }
+
+        for (int field = 0; field < kFields; ++field) {
+            shared.fact[fact_row(local, direction) + field] = unreached(size);
+        }
+    }
+}
+
+template <bool SlotFacts, typename Slot, typename Cell>
 __device__ void mark_targets_and_give_jobs(const Lane<Slot, Cell>& lane, const Inputs<Slot, Cell>& in, const Outputs& out, const Shared& shared, int64_t lane_index) {
     const Extents& size = lane.size;
 
@@ -570,6 +620,10 @@ __device__ void mark_targets_and_give_jobs(const Lane<Slot, Cell>& lane, const I
 
     if (available) {
         atomicAdd(&shared.facts->visits, 1);
+
+        if constexpr (SlotFacts) {
+            mark_queries(shared, local, size);
+        }
     }
 
     const bool harvester_given = in.harvester_given.at(lane_index)[0];
@@ -636,11 +690,11 @@ __device__ int32_t board_field(int32_t board, int32_t words) {
 }
 
 template <typename Slot, typename Cell>
-__device__ void load_boards(const Lane<Slot, Cell>& lane, const Shared& shared) {
+__device__ void load_cell_boards(const Lane<Slot, Cell>& lane, const Shared& shared) {
     const Extents& size = lane.size;
     const int32_t words = board_words(size.cells);
     const int32_t bit = static_cast<int32_t>(threadIdx.x) % kWordBits;
-    const int16_t unreached = static_cast<int16_t>(size.cells + 1);
+    const int16_t unknown = unreached(size);
 
     for (int32_t first = static_cast<int32_t>(threadIdx.x) - bit; first < words * kWordBits; first += blockDim.x) {
         const int32_t cell = first + bit;
@@ -651,6 +705,7 @@ __device__ void load_boards(const Lane<Slot, Cell>& lane, const Shared& shared) 
         const bool empty = inside && static_cast<int32_t>(lane.entity_at[cell]) == kAbsent;
         const uint32_t not_first = __ballot_sync(kFullWarp, inside && column != 0);
         const uint32_t not_last = __ballot_sync(kFullWarp, inside && column != size.width - 1);
+        const uint32_t occupied = __ballot_sync(kFullWarp, inside && !empty);
 
         for (int field = 0; field < kFields; ++field) {
             const uint32_t targets = shared.frontier[field * words + word];
@@ -664,23 +719,86 @@ __device__ void load_boards(const Lane<Slot, Cell>& lane, const Shared& shared) 
             }
 
             if (inside) {
-                shared.fact[field * size.cells + cell] = unreached;
+                shared.fact[field * size.cells + cell] = unknown;
             }
         }
 
         if (bit == 0) {
             shared.not_first[word] = not_first;
             shared.not_last[word] = not_last;
+            shared.occupied[word] = occupied;
         }
     }
 }
 
 template <typename Slot, typename Cell>
+__device__ void load_slot_boards(const Lane<Slot, Cell>& lane, const Shared& shared) {
+    const Extents& size = lane.size;
+    const int32_t words = board_words(size.cells);
+    const int32_t bit = static_cast<int32_t>(threadIdx.x) % kWordBits;
+
+    for (int32_t first = static_cast<int32_t>(threadIdx.x) - bit; first < words * kWordBits; first += blockDim.x) {
+        const int32_t cell = first + bit;
+        const int32_t word = first / kWordBits;
+        const bool inside = cell < size.cells;
+        const int32_t column = inside ? cell % size.width : 0;
+        const bool empty = inside && static_cast<int32_t>(lane.entity_at[cell]) == kAbsent;
+        const uint32_t not_first = __ballot_sync(kFullWarp, inside && column != 0);
+        const uint32_t not_last = __ballot_sync(kFullWarp, inside && column != size.width - 1);
+        const uint32_t occupied = __ballot_sync(kFullWarp, inside && !empty);
+        const uint32_t open = __ballot_sync(kFullWarp, inside && !lane.terrain[cell]);
+
+        if (bit == 0) {
+            for (int field = 0; field < kFields; ++field) {
+                shared.reached[field * words + word] = open & shared.frontier[field * words + word];
+            }
+
+            shared.open[word] = open;
+            shared.not_first[word] = not_first;
+            shared.not_last[word] = not_last;
+            shared.occupied[word] = occupied;
+        }
+    }
+}
+
+template <typename Slot, typename Cell>
+__device__ void answer(const Lane<Slot, Cell>& lane, const Shared& shared, int field, int32_t cell, int16_t fact) {
+    const Extents& size = lane.size;
+
+    for (int32_t direction = 0; direction < kDirections; ++direction) {
+        bool on_board = false;
+        const int32_t from = stepped(cell % size.width, cell / size.width, opposite(direction), size, on_board);
+
+        if (!on_board || !is_set(shared.occupied, from)) {
+            continue;
+        }
+
+        const int32_t local = lane.own_local(static_cast<int32_t>(lane.entity_at[from]));
+
+        if (local < 0 || local >= size.capacity || (shared.slot[local] & kSlotAvailable) == 0) {
+            continue;
+        }
+
+        int16_t& entry = shared.fact[fact_row(local, direction) + field];
+
+        if (entry == unreached(size)) {
+            entry = fact;
+        }
+    }
+}
+
+template <bool SlotFacts, typename Slot, typename Cell>
 __device__ void measure_distances(const Lane<Slot, Cell>& lane, const Shared& shared) {
     const Extents& size = lane.size;
     const int32_t words = board_words(size.cells);
     const int32_t boards = kFields * words;
-    load_boards(lane, shared);
+
+    if constexpr (SlotFacts) {
+        load_slot_boards(lane, shared);
+    } else {
+        load_cell_boards(lane, shared);
+    }
+
     __syncthreads();
 
     for (int32_t level = 0;; ++level) {
@@ -695,20 +813,34 @@ __device__ void measure_distances(const Lane<Slot, Cell>& lane, const Shared& sh
             const uint32_t not_first = shared.not_first[word];
             const uint32_t not_last = shared.not_last[word];
             const uint32_t grown = neighbours<false>(field_frontier, nullptr, word, size, not_first, not_last);
-            const uint32_t measured = level == 0 ? neighbours<true>(field_frontier, shared.passable + field * words, word, size, not_first, not_last) : grown;
-            const uint32_t touched = shared.touched[board];
-            const uint32_t reached = shared.reached[board];
-            const uint32_t fresh = grown & shared.passable[board] & ~reached;
-            shared.touched[board] = touched | measured;
-            shared.reached[board] = reached | fresh;
-            next_frontier[board] = fresh;
-            grew = grew || fresh != 0u;
 
-            for (uint32_t first_touch = measured & ~touched; first_touch != 0u; first_touch &= first_touch - 1u) {
-                const int32_t cell = word * kWordBits + __ffs(static_cast<int>(first_touch)) - 1;
+            if constexpr (SlotFacts) {
+                const uint32_t measured = level == 0 ? neighbours<true>(field_frontier, shared.open, word, size, not_first, not_last) : grown;
+                const uint32_t reached = shared.reached[board];
+                const uint32_t fresh = grown & shared.open[word] & ~shared.occupied[word] & ~reached;
+                shared.reached[board] = reached | fresh;
+                next_frontier[board] = fresh;
+                grew = grew || fresh != 0u;
 
-                if (cell < size.cells) {
-                    shared.fact[field * size.cells + cell] = static_cast<int16_t>(level + 1);
+                for (uint32_t hits = measured & shared.queried[word]; hits != 0u; hits &= hits - 1u) {
+                    answer(lane, shared, field, word * kWordBits + __ffs(static_cast<int>(hits)) - 1, static_cast<int16_t>(level + 1));
+                }
+            } else {
+                const uint32_t measured = level == 0 ? neighbours<true>(field_frontier, shared.passable + field * words, word, size, not_first, not_last) : grown;
+                const uint32_t touched = shared.touched[board];
+                const uint32_t reached = shared.reached[board];
+                const uint32_t fresh = grown & shared.passable[board] & ~reached;
+                shared.touched[board] = touched | measured;
+                shared.reached[board] = reached | fresh;
+                next_frontier[board] = fresh;
+                grew = grew || fresh != 0u;
+
+                for (uint32_t first_touch = measured & ~touched; first_touch != 0u; first_touch &= first_touch - 1u) {
+                    const int32_t cell = word * kWordBits + __ffs(static_cast<int>(first_touch)) - 1;
+
+                    if (cell < size.cells) {
+                        shared.fact[field * size.cells + cell] = static_cast<int16_t>(level + 1);
+                    }
                 }
             }
         }
@@ -850,12 +982,14 @@ __device__ void first_unaffordable(const Lane<Slot, Cell>& lane, const Shared& s
     __syncwarp();
 }
 
-template <typename Slot, typename Cell>
-__device__ int32_t scored(const Lane<Slot, Cell>& lane, const Shared& shared, const Unit& unit, const Candidate& candidate, int32_t facts_cell) {
+template <bool SlotFacts, typename Slot, typename Cell>
+__device__ int32_t scored(const Lane<Slot, Cell>& lane, const Shared& shared, const Unit& unit, const Candidate& candidate, int32_t site) {
     const Extents& size = lane.size;
-    const int32_t enemy = shared.fact[kEnemy * size.cells + facts_cell];
-    const int32_t resource = shared.fact[kResource * size.cells + facts_cell];
-    const int32_t own_base = shared.fact[kOwnBase * size.cells + facts_cell];
+    const int16_t* const fact = SlotFacts ? shared.fact + fact_row(unit.slot, clip(candidate.direction, 0, kDirections - 1)) : shared.fact + site;
+    const int32_t stride = SlotFacts ? 1 : size.cells;
+    const int32_t enemy = fact[kEnemy * stride];
+    const int32_t resource = fact[kResource * stride];
+    const int32_t own_base = fact[kOwnBase * stride];
     const int32_t worst = -size.cells;
     const bool idle = candidate.kind == kKindNone;
     const bool attack = candidate.kind == kKindAttack;
@@ -874,7 +1008,7 @@ __device__ int32_t scored(const Lane<Slot, Cell>& lane, const Shared& shared, co
             return -resource;
         }
 
-        return shared.around[size.cells + facts_cell];
+        return occupied_around(shared, site, kBaseSiteRadius, size);
     }
 
     const int32_t soldier = idle || produce ? worst : attack ? kSoldierAttackScore : -enemy;
@@ -915,10 +1049,10 @@ __device__ int32_t scored(const Lane<Slot, Cell>& lane, const Shared& shared, co
     }
 
     const bool no_barracks = shared.facts->no_barracks != 0;
-    return no_barracks && produce ? kBuildSiteScore - shared.around[facts_cell] : gather;
+    return no_barracks && produce ? kBuildSiteScore - occupied_around(shared, site, kBuildSiteRadius, size) : gather;
 }
 
-template <typename Slot, typename Cell>
+template <bool SlotFacts, typename Slot, typename Cell>
 __device__ void judge(const Lane<Slot, Cell>& lane, const Shared& shared, const Unit& unit, const Around& found) {
     const Extents& size = lane.size;
     const Window& window = lane.window;
@@ -937,15 +1071,15 @@ __device__ void judge(const Lane<Slot, Cell>& lane, const Shared& shared, const 
             target_cell = neighbour(unit, known, size);
         }
 
-        const int32_t facts_cell = clip(target_cell, 0, size.cells - 1);
-        const int32_t score = scored(lane, shared, unit, candidate, facts_cell);
+        const int32_t known_cell = clip(target_cell, 0, size.cells - 1);
+        const int32_t score = marked ? scored<SlotFacts>(lane, shared, unit, candidate, known_cell) : 0;
         int32_t list_position = kAfterEveryAttack + index;
 
         if (candidate.kind == kKindAttack) {
             if (attack_range == 1) {
                 list_position = adjacent_order(lane.offset(candidate.offset));
             } else {
-                const int32_t occupant = static_cast<int32_t>(lane.entity_at[facts_cell]);
+                const int32_t occupant = static_cast<int32_t>(lane.entity_at[known_cell]);
                 list_position = lane.birth[clip(occupant, 0, size.entities - 1)];
             }
         }
@@ -1037,7 +1171,7 @@ __device__ int32_t drawn(const Shared& shared, const Window& window, draw::Key k
     return chosen == window.candidates ? 0 : chosen;
 }
 
-template <typename Slot, typename Cell>
+template <bool SlotFacts, typename Slot, typename Cell>
 __device__ void walk(const Lane<Slot, Cell>& lane, const Shared& shared) {
     const Extents& size = lane.size;
     const int32_t visits = shared.facts->visits;
@@ -1063,7 +1197,7 @@ __device__ void walk(const Lane<Slot, Cell>& lane, const Shared& shared) {
             first_unaffordable(lane, shared, unit);
         }
 
-        judge(lane, shared, unit, found);
+        judge<SlotFacts>(lane, shared, unit, found);
 
         for (uint32_t attempt = 0;; ++attempt) {
             bool left = false;
@@ -1137,24 +1271,23 @@ __device__ void write_commands(const Lane<Slot, Cell>& lane, const Shared& share
     }
 }
 
-template <typename Slot, typename Cell>
-__global__ void __launch_bounds__(nanorts::classic::whole_act::kMaxThreads) act_kernel(Inputs<Slot, Cell> in, Outputs out, Extents size, Window window) {
+template <typename Slot, typename Cell, int Bound, bool SlotFacts>
+__global__ void __launch_bounds__(Bound) act_kernel(Inputs<Slot, Cell> in, Outputs out, Extents size, Window window) {
     extern __shared__ uint64_t memory[];
     const int64_t lane_index = blockIdx.x;
     const Lane<Slot, Cell> lane(in, lane_index, size, window);
-    const Shared shared = Shared::carve(memory, size, window);
-    read_slots(lane, in, shared, lane_index);
+    const Shared shared = Shared::carve<SlotFacts>(memory, size, window);
+    read_slots<SlotFacts>(lane, in, shared, lane_index);
     const bool own_available = static_cast<int32_t>(threadIdx.x) < size.capacity && (shared.slot[threadIdx.x] & kSlotAvailable) != 0;
 
     if (__syncthreads_or(own_available) != 0) {
-        count_sites(lane, shared);
-        mark_targets_and_give_jobs(lane, in, out, shared, lane_index);
+        mark_targets_and_give_jobs<SlotFacts>(lane, in, out, shared, lane_index);
         __syncthreads();
-        measure_distances(lane, shared);
+        measure_distances<SlotFacts>(lane, shared);
         __syncthreads();
 
         if (threadIdx.x < nanorts::classic::whole_act::kWarp) {
-            walk(lane, shared);
+            walk<SlotFacts>(lane, shared);
         }
 
         __syncthreads();
@@ -1172,7 +1305,7 @@ __global__ void __launch_bounds__(nanorts::classic::whole_act::kMaxThreads) act_
     }
 }
 
-template <typename Slot, typename Cell>
+template <typename Slot, typename Cell, int Bound, bool SlotFacts>
 ffi::Error launch(cudaStream_t stream, nanorts::classic::whole_act::Operands& operands, const Outputs& outputs, const Extents& size, const Window& window, int64_t lanes) {
     Inputs<Slot, Cell> in{};
 
@@ -1223,14 +1356,14 @@ ffi::Error launch(cudaStream_t stream, nanorts::classic::whole_act::Operands& op
     }
 
     const int threads = nanorts::classic::whole_act::threads_for(size.capacity);
-    const int64_t shared = shared_bytes(size.cells, size.capacity, window.candidates, size.types);
+    const int64_t shared = shared_bytes<SlotFacts>(size.cells, size.capacity, window.candidates, size.types);
     static nanorts::classic::whole_act::SharedOptIn opt_in;
 
-    if (auto e = opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell>), shared); e.failure()) {
+    if (auto e = opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell, Bound, SlotFacts>), shared); e.failure()) {
         return e;
     }
 
-    act_kernel<Slot, Cell><<<static_cast<unsigned>(lanes), threads, static_cast<size_t>(shared), stream>>>(in, outputs, size, window);
+    act_kernel<Slot, Cell, Bound, SlotFacts><<<static_cast<unsigned>(lanes), threads, static_cast<size_t>(shared), stream>>>(in, outputs, size, window);
     return nanorts::launched();
 }
 
@@ -1271,11 +1404,12 @@ ffi::Error check_extras(const nanorts::classic::whole_act::Operands& operands, i
 
     window.offsets = static_cast<int32_t>(steps[1]);
     window.candidates = window.offsets + 2 * kDirections + kDirections * static_cast<int32_t>(types) + kDirections + 1;
-    const int64_t columns = kProduceTypeColumn + types + window.offsets;
+    const bool mask = kProduceTypeColumn + types <= kWordBits && window.offsets <= 2 * kWordBits;
+    window.attack_column = mask ? kWordBits : static_cast<int32_t>(kProduceTypeColumn + types);
     const auto rows = words->dimensions();
 
-    if (words->element_type() != ffi::DataType::U32 || rows.size() != 4u || rows[1] != nanorts::classic::whole_act::kPlayers || rows[2] != capacity || rows[3] != (columns + kWordBits - 1) / kWordBits) {
-        return operands.refused("the Legality words are `[lanes, 2, C, W]` uint32, with W words holding a row of the table's types and offsets");
+    if (words->element_type() != ffi::DataType::U32 || rows.size() != 4u || rows[1] != nanorts::classic::whole_act::kPlayers || rows[2] != capacity || rows[3] != (mask ? kMaskWords : (window.attack_column + window.offsets + kWordBits - 1) / kWordBits)) {
+        return operands.refused("the Legality words are `[lanes, 2, C, W]` uint32: the mask form's 3 words where the 22 + T head columns fit word 0 and the attack window words 1 and 2, else W words holding a row of the table's types and offsets");
     }
 
     window.words = static_cast<int32_t>(rows[3]);
@@ -1334,9 +1468,10 @@ ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets 
         return e;
     }
 
-    const int64_t shared = shared_bytes(size.cells, size.capacity, window.candidates, size.types);
+    const bool slot_facts = shared_bytes<false>(size.cells, size.capacity, window.candidates, size.types) > nanorts::classic::whole_act::kSharedLimit;
+    const int64_t shared = slot_facts ? shared_bytes<true>(size.cells, size.capacity, window.candidates, size.types) : shared_bytes<false>(size.cells, size.capacity, window.candidates, size.types);
 
-    if (size.cells <= 0 || size.cells >= kLargestFact || size.capacity <= 0 || size.neutral < 0 || size.types <= 0 || shared > nanorts::classic::whole_act::kSharedOptInLimit || nanorts::classic::whole_act::threads_for(size.capacity) > nanorts::classic::whole_act::kMaxThreads) {
+    if (size.cells <= 0 || size.cells >= kLargestFact || size.capacity <= 0 || size.neutral < 0 || size.types <= 0 || shared > nanorts::classic::whole_act::kSharedOptInLimit || nanorts::classic::whole_act::threads_for(size.capacity) > nanorts::classic::whole_act::kBigMaxThreads) {
         return ffi::Error::InvalidArgument("a lane whose act fits one block's threads and shared memory");
     }
 
@@ -1365,24 +1500,23 @@ ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets 
         return ffi::Error::Success();
     }
 
-    using ffi::DataType;
+    return nanorts::classic::whole_act::with_instance<nanorts::classic::whole_act::kBigMaxThreads>(slot, cell, size.capacity, [&](auto slot_type, auto cell_type, auto bound) {
+        if (slot_facts) {
+            return launch<decltype(slot_type), decltype(cell_type), decltype(bound)::value, true>(stream, operands, outputs, size, window, lanes);
+        }
 
-    if (slot == DataType::S16 && cell == DataType::S16) {
-        return launch<int16_t, int16_t>(stream, operands, outputs, size, window, lanes);
-    }
-
-    if (slot == DataType::S16) {
-        return launch<int16_t, int32_t>(stream, operands, outputs, size, window, lanes);
-    }
-
-    if (cell == DataType::S16) {
-        return launch<int32_t, int16_t>(stream, operands, outputs, size, window, lanes);
-    }
-
-    return launch<int32_t, int32_t>(stream, operands, outputs, size, window, lanes);
+        return launch<decltype(slot_type), decltype(cell_type), decltype(bound)::value, false>(stream, operands, outputs, size, window, lanes);
+    });
 }
 
-const nanorts::Kernels nanorts_classic_obi_act_kernels("nanorts_classic_obi_act", {nanorts::kernel(act_kernel<int16_t, int16_t>), nanorts::kernel(act_kernel<int16_t, int32_t>), nanorts::kernel(act_kernel<int32_t, int16_t>), nanorts::kernel(act_kernel<int32_t, int32_t>)});
+std::vector<const void*> act_kernels() {
+    std::vector<const void*> kernels = nanorts::classic::whole_act::instances<nanorts::classic::whole_act::kBigMaxThreads>([](auto slot, auto cell, auto bound) { return nanorts::kernel(act_kernel<decltype(slot), decltype(cell), decltype(bound)::value, false>); });
+    const std::vector<const void*> slot_facts = nanorts::classic::whole_act::instances<nanorts::classic::whole_act::kBigMaxThreads>([](auto slot, auto cell, auto bound) { return nanorts::kernel(act_kernel<decltype(slot), decltype(cell), decltype(bound)::value, true>); });
+    kernels.insert(kernels.end(), slot_facts.begin(), slot_facts.end());
+    return kernels;
+}
+
+const nanorts::Kernels nanorts_classic_obi_act_kernels("nanorts_classic_obi_act", act_kernels());
 
 }
 

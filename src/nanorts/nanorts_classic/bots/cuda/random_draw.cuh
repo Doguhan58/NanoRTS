@@ -9,6 +9,7 @@ namespace nanorts::classic::random_draw {
 constexpr uint32_t kParity = 0x1BD11BDAu;
 
 constexpr int kMantissaShift = 9;
+constexpr uint32_t kMantissas = 1u << (32 - kMantissaShift);
 constexpr uint32_t kOneBits = 0x3F800000u;
 
 constexpr float kTiny = FLT_MIN;
@@ -58,9 +59,13 @@ __host__ __device__ inline uint32_t bits(Key key, uint32_t index) {
     return x0 ^ x1;
 }
 
-__device__ inline float uniform(Key key, uint32_t index) {
-    const float floats = __fsub_rn(__uint_as_float((bits(key, index) >> kMantissaShift) | kOneBits), 1.0f);
+__device__ inline float uniform_of_mantissa(uint32_t mantissa) {
+    const float floats = __fsub_rn(__uint_as_float(mantissa | kOneBits), 1.0f);
     return fmaxf(kTiny, __fadd_rn(__fmul_rn(floats, kSpan), kTiny));
+}
+
+__device__ inline float uniform(Key key, uint32_t index) {
+    return uniform_of_mantissa(bits(key, index) >> kMantissaShift);
 }
 
 __device__ inline float gumbel_of(float u) {

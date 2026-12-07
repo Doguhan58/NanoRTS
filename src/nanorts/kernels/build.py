@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import hashlib
 import importlib.metadata
@@ -35,9 +36,11 @@ _FLAGS = (
 )
 
 _FORMAT = "nanorts-kernels/3"
+_OBJECT_FORMAT = "nanorts-kernel-object/1"
 
 _LIBRARY = "libnanorts_kernels.so"
 _RECORD = "build.json"
+_OBJECTS = "objects"
 
 _CACHE_VARIABLE = "NANORTS_KERNEL_CACHE"
 
@@ -130,19 +133,24 @@ def _version(architecture: str) -> tuple[int, int]:
 
 
 def _digest(package: Path, compilers: Toolchain) -> str:
-    hashed = hashlib.sha256()
-    for part in (
-        _FORMAT,
-        *_FLAGS,
-        *_images(compilers),
-        *compilers.versions,
-        importlib.metadata.version("jaxlib"),
-    ):
-        hashed.update(part.encode() + b"\0")
+    hashed = hashlib.sha256(_settings(_FORMAT, compilers))
     for source in _sources(package):
         hashed.update(source.relative_to(package).as_posix().encode() + b"\0")
         hashed.update(source.read_bytes() + b"\0")
     return hashed.hexdigest()
+
+
+def _settings(tag: str, compilers: Toolchain) -> bytes:
+    return b"".join(
+        part.encode() + b"\0"
+        for part in (
+            tag,
+            *_FLAGS,
+            *_images(compilers),
+            *compilers.versions,
+            importlib.metadata.version("jaxlib"),
+        )
+    )
 
 
 def cache() -> Path:
@@ -168,9 +176,10 @@ def build(package: Path, compilers: Toolchain, directory: Path) -> Build:
     work = Path(tempfile.mkdtemp(prefix=".build-", dir=directory))
     try:
         (work / _BUILD_ID_HEADER).write_text(f'#define NANORTS_BUILD_ID "{name}"\n')
-        command = _nvcc_command(package, compilers, work)
+        objects = _objects(package, compilers, work, directory / _OBJECTS)
+        command = _link_command(compilers, work, objects)
         _run_nvcc(command)
-        _write_record(work, final, name, command, compilers, package)
+        _write_record(work, final, name, command, _unit_command(package, compilers, work), compilers, package, objects)
         _place(work, final, name)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -193,12 +202,32 @@ def _images(compilers: Toolchain) -> tuple[str, ...]:
     return (*sass, "-gencode", f"arch={compilers.ptx},code={compilers.ptx}")
 
 
-def _nvcc_command(package: Path, compilers: Toolchain, work: Path) -> list[str]:
+def _objects(package: Path, compilers: Toolchain, work: Path, store: Path) -> dict[str, Path]:
+    store.mkdir(exist_ok=True)
     units = [path for path in _sources(package) if path.suffix == ".cu"]
+    command = _unit_command(package, compilers, work)
+    with concurrent.futures.ThreadPoolExecutor(_workers(compilers)) as pool:
+        listed = list(pool.map(lambda unit: _dependencies(command, unit), units))
+        keys = _keys(listed, _settings(_OBJECT_FORMAT, compilers), (work.resolve(), package.resolve()))
+        objects = {unit: store / f"{key}.o" for unit, key in zip(units, keys, strict=True)}
+        missing = sorted(
+            (unit for unit, target in objects.items() if not target.is_file()),
+            key=lambda unit: unit.stat().st_size,
+            reverse=True,
+        )
+        compiling = [pool.submit(_compile, command, unit, objects[unit]) for unit in missing]
+    for compiled in compiling:
+        compiled.result()
+    return {unit.relative_to(package).as_posix(): target for unit, target in objects.items()}
+
+
+def _unit_command(package: Path, compilers: Toolchain, work: Path) -> list[str]:
     includes = sorted({str(path.parent) for path in _sources(package)})
+    flags = [flag for flag in _FLAGS if flag != "-shared"]
+    flags[flags.index("--threads") + 1] = str(_threads(compilers))
     return [
         str(compilers.nvcc),
-        *_FLAGS,
+        *flags,
         *_images(compilers),
         "-ccbin",
         str(compilers.host),
@@ -207,13 +236,63 @@ def _nvcc_command(package: Path, compilers: Toolchain, work: Path) -> list[str]:
         *(argument for include in includes for argument in ("-I", include)),
         "-I",
         str(work),
-        "-o",
-        str(work / _LIBRARY),
-        *(str(path) for path in units),
     ]
 
 
-def _run_nvcc(command: list[str]) -> None:
+def _threads(compilers: Toolchain) -> int:
+    images = len(compilers.architectures) + (compilers.ptx is not None)
+    return min((images + 3) // 2, os.cpu_count() or 1)
+
+
+def _workers(compilers: Toolchain) -> int:
+    return max(1, (os.cpu_count() or 1) // _threads(compilers))
+
+
+def _dependencies(command: list[str], unit: Path) -> list[str]:
+    _, _, listed = _run_nvcc([*command, "-M", str(unit)]).replace("\\\n", " ").partition(": ")
+    return [re.sub(r"\\(.)", r"\1", name) for name in re.findall(r"(?:\\.|\S)+", listed)]
+
+
+def _keys(listed: list[list[str]], settings: bytes, roots: tuple[Path, ...]) -> list[str]:
+    files: dict[str, bytes] = {}
+    for name in {name for names in listed for name in names}:
+        path = Path(name).resolve()
+        files[name] = _label(path, roots).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest()
+    return [hashlib.sha256(settings + b"".join(files[name] for name in names)).hexdigest() for names in listed]
+
+
+def _label(path: Path, roots: tuple[Path, ...]) -> str:
+    for index, root in enumerate(roots):
+        if path.is_relative_to(root):
+            return f"{index}:{path.relative_to(root).as_posix()}"
+    return path.as_posix()
+
+
+def _compile(command: list[str], unit: Path, target: Path) -> None:
+    handle, name = tempfile.mkstemp(prefix=".", suffix=".o", dir=target.parent)
+    os.close(handle)
+    partial = Path(name)
+    try:
+        _run_nvcc([*command, "-c", str(unit), "-o", str(partial)])
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _link_command(compilers: Toolchain, work: Path, objects: dict[str, Path]) -> list[str]:
+    return [
+        str(compilers.nvcc),
+        *_FLAGS,
+        *_images(compilers),
+        "-ccbin",
+        str(compilers.host),
+        "-o",
+        str(work / _LIBRARY),
+        *(str(path) for path in objects.values()),
+    ]
+
+
+def _run_nvcc(command: list[str]) -> str:
     try:
         completed = subprocess.run(
             command,
@@ -227,12 +306,15 @@ def _run_nvcc(command: list[str]) -> None:
     if completed.returncode != 0:
         tail = "\n".join((completed.stderr or completed.stdout).splitlines()[-20:])
         raise KernelBuildError(f"nvcc exited {completed.returncode}:\n{tail}")
+    return completed.stdout
 
 
-def _write_record(work: Path, final: Path, name: str, command: list[str], compilers: Toolchain, package: Path) -> None:
+def _write_record(work: Path, final: Path, name: str, command: list[str], unit_command: list[str], compilers: Toolchain, package: Path, objects: dict[str, Path]) -> None:
     record = {
         "digest": name,
         "command": [part.replace(str(work), str(final)) for part in command],
+        "unit_command": [part.replace(str(work), str(final)) for part in unit_command],
+        "objects": {unit: path.name for unit, path in objects.items()},
         "versions": list(compilers.versions),
         "architectures": list(compilers.architectures),
         "ptx": compilers.ptx,

@@ -32,6 +32,16 @@ struct Admitted {
 
 constexpr int kTargetOwners = 3;
 
+constexpr int32_t kParkedRequestWords = 6;
+
+__host__ __device__ constexpr int32_t admitted_words(int32_t types) {
+    return kPlayers * (2 + kTargetOwners + types);
+}
+
+__device__ inline Admitted admitted_in(int32_t* tallies) {
+    return Admitted{tallies, tallies + kPlayers, tallies + kPlayers * (2 + kTargetOwners), tallies + 2 * kPlayers};
+}
+
 struct CommandTable {
     const int32_t* kind;
     const int32_t* direction;
@@ -40,58 +50,26 @@ struct CommandTable {
     const int32_t* produced_type;
     const int32_t* request_order;
 
-    __device__ Command at(int32_t local) const {
+    template <typename Slot, typename Cell>
+    __device__ int32_t listed_kind(const LaneState<Slot, Cell>&, const Extents&, int32_t local, bool live) const {
+        return live ? kind[local] : kKindAbsent;
+    }
+
+    __device__ int32_t requested(int32_t local, bool issues) const {
+        return issues ? request_order[local] : kAbsent;
+    }
+
+    template <typename Slot, typename Cell>
+    __device__ Command at(const LaneState<Slot, Cell>&, const Extents&, int32_t local) const {
         return Command{kind[local], direction[local], none_duration[local], target_cell[local], produced_type[local]};
     }
 };
 
-template <typename Slot, typename Cell>
-__device__ int32_t order_requests(const LaneState<Slot, Cell>& state, const Extents& size, const CommandTable& commands, Slot* requests, uint64_t* listed) {
-    const int lane = threadIdx.x % 32;
+__device__ inline uint64_t request_key(const Extents& size, int32_t local, int32_t requested, int32_t birth) {
     const int rank_bits = max(1, 32 - __clz(size.capacity - 1));
-    const int32_t highest_rank = (1 << rank_bits) - 1;
-    auto rank = [&](int32_t local) {
-        const int32_t requested = commands.request_order[local];
-        return clip(requested == kAbsent ? 0 : requested, 0, highest_rank);
-    };
-
-    auto issued = [&](int32_t local) { return state.active(size.neutral + local) && commands.kind[local] != kKindAbsent; };
-    int32_t ordered = 0;
-
-    for (int player = 0; player < kPlayers; ++player) {
-        const int32_t start = player * size.capacity;
-        int32_t player_requests = 0;
-
-        for (int32_t base = 0; base < size.capacity; base += 32) {
-            const int32_t local = start + base + lane;
-            const bool issues = base + lane < size.capacity && issued(local);
-            const unsigned issuing_lanes = __ballot_sync(kWarp, issues);
-
-            if (issues) {
-                listed[player_requests + __popc(issuing_lanes & lanes_below())] = ranked_entry(rank(local), state.birth[size.neutral + local], local);
-            }
-
-            player_requests += __popc(issuing_lanes);
-        }
-
-        __syncwarp();
-
-        for (int32_t position = lane; position < player_requests; position += 32) {
-            const uint64_t entry = listed[position];
-            int32_t place = 0;
-
-            for (int32_t other = 0; other < player_requests; ++other) {
-                place += listed[other] < entry;
-            }
-
-            requests[ordered + place] = static_cast<Slot>(size.neutral + ranked_local(entry));
-        }
-
-        __syncwarp();
-        ordered += player_requests;
-    }
-
-    return ordered;
+    const int32_t rank = clip(requested == kAbsent ? 0 : requested, 0, (1 << rank_bits) - 1);
+    const int32_t player = local >= size.capacity;
+    return ranked_entry((player << rank_bits) | rank, birth, local);
 }
 
 __device__ inline bool claims_position(int32_t kind) {
@@ -157,24 +135,20 @@ __device__ bool position_is_blocked(const LaneState<Slot, Cell>& state, const Ex
 }
 
 template <typename Slot, typename Cell>
-__device__ void count_admitted(const LaneState<Slot, Cell>& state, const Extents& size, const Admitted& admitted, int32_t player, int32_t kind, const Command& command, bool issued) {
-    if (!issued) {
-        return;
-    }
-
+__device__ void count_admitted(const LaneState<Slot, Cell>& state, const Extents& size, const Admitted& admitted, int32_t player, int32_t kind, const Command& command) {
     if (kind == kKindHarvest) {
-        admitted.harvest[player] += 1;
+        atomicAdd(&admitted.harvest[player], 1);
     } else if (kind == kKindReturn) {
-        admitted.return_[player] += 1;
+        atomicAdd(&admitted.return_[player], 1);
     } else if (kind == kKindProduce) {
-        admitted.produce[player * size.types + clip(command.produced_type, 0, size.types - 1)] += 1;
+        atomicAdd(&admitted.produce[player * size.types + clip(command.produced_type, 0, size.types - 1)], 1);
     } else if (kind == kKindAttack) {
         const int32_t occupant = static_cast<int32_t>(state.entity_at[clip(command.target_cell, 0, size.cells - 1)]);
         const int32_t target_owner = occupant == kAbsent ? kAbsent : static_cast<int32_t>(state.owner[clip(occupant, 0, size.entities - 1)]);
         const int32_t target_owner_index = target_owner + 1;
 
         if (target_owner_index >= 0 && target_owner_index < kTargetOwners) {
-            admitted.attack_by_target_owner[player * kTargetOwners + target_owner_index] += 1;
+            atomicAdd(&admitted.attack_by_target_owner[player * kTargetOwners + target_owner_index], 1);
         }
     }
 }
@@ -189,8 +163,9 @@ __device__ PendingClaim pending_claim(const LaneState<Slot, Cell>& state, const 
 }
 
 template <typename Slot, typename Cell>
-__device__ void assign_pending_action(const LaneState<Slot, Cell>& state, int32_t slot, const Command& command, const Resolved& resolved, int32_t time, int32_t duration, int32_t order) {
+__device__ void assign_pending_action(const LaneState<Slot, Cell>& state, int32_t slot, const Command& command, const Resolved& resolved, int32_t time, int32_t requested_duration, int32_t order) {
     const int32_t kind = resolved.kind;
+    const int32_t duration = kind == kKindNone ? resolved.none_duration : requested_duration;
     const bool keeps_direction = kind == kKindMove || kind == kKindHarvest || kind == kKindReturn || kind == kKindProduce;
     state.pending_kind[slot] = static_cast<int8_t>(kind);
     state.pending_direction[slot] = static_cast<int8_t>(keeps_direction ? command.direction : kAbsent);
@@ -203,11 +178,7 @@ __device__ void assign_pending_action(const LaneState<Slot, Cell>& state, int32_
 }
 
 template <typename Slot, typename Cell>
-__device__ void admit_one(const LaneState<Slot, Cell>& state, const Extents& size, const Content& content, const Slot* entries, int32_t count, Strategy strategy, draws::Key root, const Admitted& admitted, int32_t slot, const Command& command) {
-    const bool leader = threadIdx.x % 32 == 0;
-    const int32_t player = (slot - size.neutral) / size.capacity;
-    const int32_t time = *state.time;
-    const bool issued = state.active(slot) && command.kind != kKindAbsent;
+__device__ RequestedAction checked_request(const LaneState<Slot, Cell>& state, const Extents& size, const Content& content, int32_t slot, const Command& command) {
     const int32_t unit_type = state.unit_type[slot];
     const int32_t cell = static_cast<int32_t>(state.cell[slot]);
     const int32_t owner = state.owner[slot];
@@ -225,27 +196,63 @@ __device__ void admit_one(const LaneState<Slot, Cell>& state, const Extents& siz
         none_duration = requested_duration;
     }
 
-    if (leader) {
-        count_admitted(state, size, admitted, player, kind, command, issued);
-    }
-
-    const RequestedAction request{
-        kind, none_duration, requested_duration, reservation(content, size.width, cell, owner, kind, command.direction, command.produced_type, issued), state.birth[slot],
+    return RequestedAction{
+        kind, none_duration, requested_duration, reservation(content, size.width, cell, owner, kind, command.direction, command.produced_type, true), state.birth[slot],
     };
+}
 
-    const Resolved resolved = resolve(state, size, entries, count, strategy, root, request, [&](int32_t entry) { return pending_claim(state, size, content, entry); });
+struct Admissions {
+    unsigned appending;
+    unsigned ordered;
+};
 
-    const int32_t duration = resolved.kind == kKindNone ? resolved.none_duration : requested_duration;
-    const int32_t held_order = state.pending_order[slot];
-    const bool appends = issued && held_order == kAbsent;
-    const int32_t order = held_order == kAbsent ? *state.next_pending_order : held_order;
+template <typename Slot, typename Cell>
+__device__ Admissions admit_claimless(const LaneState<Slot, Cell>& state, const Extents& size, const Content& content, const Admitted& admitted, int32_t time, int32_t next_order, Slot* appended, int32_t* parked, bool issues, int32_t slot, const Command& command) {
+    RequestedAction request{};
+    bool appends = false;
 
-    if (leader && issued && is_in_range(slot, size.entities)) {
-        assign_pending_action(state, slot, command, resolved, time, duration, order);
+    if (issues) {
+        request = checked_request(state, size, content, slot, command);
+        count_admitted(state, size, admitted, (slot - size.neutral) / size.capacity, request.kind, command);
+        appends = state.pending_order[slot] == kAbsent;
     }
 
-    if (leader && appends) {
-        *state.next_pending_order = wrapping_add(*state.next_pending_order, 1);
+    const unsigned appending = __ballot_sync(kWarp, appends);
+    const int32_t appended_before = __popc(appending & lanes_below());
+    const bool ordered = issues && (!appends || may_conflict(request.reservation));
+
+    if (appends) {
+        appended[appended_before] = static_cast<Slot>(slot);
+    }
+
+    if (ordered) {
+        int32_t* row = parked + (threadIdx.x % 32) * kParkedRequestWords;
+        row[0] = request.kind | (request.reservation.player << 8);
+        row[1] = request.none_duration;
+        row[2] = request.duration;
+        row[3] = request.reservation.position;
+        row[4] = request.reservation.cost;
+        row[5] = request.birth;
+    }
+
+    if (issues && !ordered) {
+        assign_pending_action(state, slot, command, Resolved{request.kind, request.none_duration, 0}, time, request.duration, wrapping_add(next_order, appended_before));
+    }
+
+    return Admissions{appending, __ballot_sync(kWarp, ordered)};
+}
+
+template <typename Slot, typename Cell>
+__device__ void admit_one(const LaneState<Slot, Cell>& state, const Extents& size, const Content& content, const Slot* entries, int32_t count, Strategy strategy, draws::Key root, int32_t time, int32_t next_order, int32_t& alternating_count, const int32_t* parked, int32_t slot, const Command& command) {
+    const int32_t kind = parked[0] & 0xff;
+    const RequestedAction request{kind, parked[1], parked[2], Reservation{claims_position(kind), parked[3], parked[4], parked[0] >> 8}, parked[5]};
+    const Resolved resolved = resolve(state, size, entries, count, strategy, root, time, alternating_count, request, [&](int32_t entry) { return pending_claim(state, size, content, entry); });
+
+    const int32_t held_order = state.pending_order[slot];
+    const int32_t order = held_order == kAbsent ? next_order : held_order;
+
+    if (threadIdx.x % 32 == 0) {
+        assign_pending_action(state, slot, command, resolved, time, request.duration, order);
     }
 
     __syncwarp();

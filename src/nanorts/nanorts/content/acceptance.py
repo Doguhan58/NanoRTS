@@ -1,7 +1,9 @@
 from typing import Final
 
 from nanorts.nanorts.content.document import ContentDocument, ContentError, UnitRecord
-from nanorts.nanorts.model import OWNER_NEUTRAL, PLAYER_COUNT, UnitType
+from nanorts.nanorts.model import OWNER_NEUTRAL, PLAYER_COUNT, TYPE_NAMES, UnitType
+
+_NEUTRAL_TYPES: Final[frozenset[str]] = frozenset(TYPE_NAMES)
 
 _INT32_MIN: Final[int] = -(2**31)
 _INT32_MAX: Final[int] = 2**31 - 1
@@ -81,6 +83,7 @@ def _check_units(document: ContentDocument, table: tuple[UnitType, ...]) -> None
         _check_on_board(unit, document)
         _check_unoccupied(unit, occupied)
         _check_owner_declared(unit, declared_players)
+        _check_neutral_type(unit)
 
 
 def _check_unit_fields_fit_int32(unit: UnitRecord, position: int) -> None:
@@ -138,6 +141,15 @@ def _check_owner_declared(unit: UnitRecord, declared_players: set[int]) -> None:
         raise ContentError(
             f"clause 5: unit ID {unit.id} names player {unit.player}, "
             "which no player record declares",
+            clause=5,
+        )
+
+
+def _check_neutral_type(unit: UnitRecord) -> None:
+    if unit.player == OWNER_NEUTRAL and unit.type not in _NEUTRAL_TYPES:
+        raise ContentError(
+            f"clause 5: unit ID {unit.id} is a neutral {unit.type}, and only "
+            f"the types {list(TYPE_NAMES)} may be neutral",
             clause=5,
         )
 

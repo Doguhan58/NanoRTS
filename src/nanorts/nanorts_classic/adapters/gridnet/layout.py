@@ -85,6 +85,10 @@ class GridNetLayout:
 
     partial_observability: bool
 
+    final_observation: bool
+
+    autoreset: str = "same_step"
+
     @property
     def actions_shape(self) -> tuple[int, int, int, int]:
         return (
@@ -113,8 +117,10 @@ class GridNetLayout:
         return (PLAYER_COUNT, self.bucket.height, self.bucket.width, width)
 
 
-def prepare(game: GameConfig, *, partial_observability: bool = False, planes_form: str = "one_hot", planes_dtype: DTypeLike = jnp.int32, mask_form: str = "rows", mask_dtype: DTypeLike = jnp.int32) -> GridNetLayout:
+def prepare(game: GameConfig, *, partial_observability: bool = False, planes_form: str = "one_hot", planes_dtype: DTypeLike = jnp.int32, mask_form: str = "rows", mask_dtype: DTypeLike = jnp.int32, final_observation: bool = True, autoreset: str = "same_step") -> GridNetLayout:
     _refuse_partial_observability(partial_observability)
+    _refuse_program_flag("final_observation", final_observation)
+    lifecycle.refuse_autoreset("gridnet.prepare", autoreset, final_observation)
     bucket = game.bucket
     _refuse_unpinned_bucket(bucket)
     _refuse_unknown_planes_form(planes_form)
@@ -139,6 +145,8 @@ def prepare(game: GameConfig, *, partial_observability: bool = False, planes_for
         mask_form=mask_form,
         mask_dtype=mask,
         partial_observability=False,
+        final_observation=final_observation,
+        autoreset=autoreset,
     )
 
 
@@ -148,6 +156,14 @@ def _refuse_partial_observability(partial_observability: bool) -> None:
             "gridnet.prepare refuses partial_observability="
             f"{partial_observability!r}: MicroRTS-Py's 31-plane partial-observation "
             f"form is outside the supported release matrix. It changes {_PARTIAL_LINES}"
+        )
+
+
+def _refuse_program_flag(name: str, value: bool) -> None:
+    if not isinstance(value, bool):
+        raise ModelError(
+            f"gridnet.prepare refuses {name}={value!r}: it must be a bool, "
+            "because it selects the compiled programs"
         )
 
 

@@ -12,8 +12,8 @@ using nanorts::whole_act::Extents;
 using nanorts::whole_act::Lanes;
 using nanorts::whole_act::StateRows;
 
-constexpr int64_t kBytesPerCell = 8;
-static_assert(kBytesPerCell == astar::kScratchBytesPerCell + 1);
+constexpr int64_t kBytesPerCell = astar::kCompactBytesPerCell;
+constexpr int64_t kCellPadding = 2 * astar::kAlignment;
 constexpr int64_t kLaneBytes = 96;
 constexpr int64_t kBytesPerSlot = 33;
 constexpr int64_t kBytesPerEntity = 12;
@@ -77,18 +77,51 @@ constexpr int32_t kFellBack = 0;
 constexpr int32_t kBlocked = 1;
 constexpr int32_t kMoved = 2;
 
-constexpr uint8_t kOpen = 1;
-constexpr uint8_t kTaken = 2;
-constexpr uint8_t kEmpty = 4;
+constexpr uint8_t kOpen = astar::kFree;
+constexpr uint8_t kTaken = 16;
+constexpr uint8_t kEmpty = 32;
+constexpr int kRememberShift = 4;
+constexpr uint8_t kExhausted = astar::kSeenBit << kRememberShift;
+constexpr int32_t kAnsweredRange = 3;
+
+static_assert((kExhausted & (astar::kStepBits | astar::kSeenBit | kOpen | kTaken | kEmpty)) == 0, "the exhausted mark shares a cell flag");
 
 constexpr unsigned long long kNoUnit = ~0ull;
+
+constexpr int kWordBits = 32;
+constexpr int kKeyWarps = 8;
+constexpr int32_t kOrderKeys = 1024;
+constexpr int64_t kScratchColumns = 2;
+constexpr int64_t kKeyColumn = 0;
+constexpr int64_t kOrderColumn = 1;
+constexpr unsigned kEveryLane = 0xffffffffu;
+constexpr int32_t kFloodBudget = 1024;
+constexpr int32_t kWholeSearch = kLast;
+constexpr int kFloodBoards = 3;
+constexpr int kTriggered = 0;
+constexpr int kHit = 1;
+constexpr int kGrew = 3;
+constexpr int kParked = 8;
+constexpr int kSignals = 20;
+constexpr int64_t kWorkspaceWaves = 16;
+
+static_assert(kFloodBudget > 0, "a paused search has popped its start");
+static_assert(kParked * sizeof(uint32_t) + sizeof(astar::Search) <= kSignals * sizeof(uint32_t), "the parked search outgrew the signal words");
 
 __host__ __device__ constexpr bool trains_at_barracks(int64_t code) {
     return code == kBarracksRush || code == kBarracksDefense;
 }
 
 constexpr int64_t shared_bytes(int64_t cells, int64_t capacity, int64_t entities) {
-    return kBytesPerCell * cells + kLaneBytes + kBytesPerSlot * capacity + kBytesPerEntity * entities;
+    return kBytesPerCell * cells + kCellPadding + kLaneBytes + kBytesPerSlot * capacity + kBytesPerEntity * entities;
+}
+
+constexpr int64_t workspace_shared_bytes(int64_t cells) {
+    return kBytesPerCell * cells + kCellPadding + kLaneBytes;
+}
+
+__host__ __device__ constexpr int64_t workspace_bytes(int64_t capacity, int64_t entities) {
+    return astar::aligned(kBytesPerSlot * capacity + kBytesPerEntity * entities);
 }
 
 constexpr int16_t kEnemyRole = 1;
@@ -139,6 +172,10 @@ struct Facts {
     int32_t kept_count = 0;
     int32_t standing = 0;
     int32_t candidate_count = 0;
+    int32_t last_present = 0;
+    int32_t last_standing = 0;
+    int32_t position = 0;
+    int32_t exhausted = 0;
 };
 
 static_assert(sizeof(Facts) <= kLaneBytes, "the lane's facts outgrew their bytes");
@@ -198,7 +235,7 @@ struct Candidates {
 };
 
 static_assert(4 + 4 * 2 == kBytesPerEntity, "the per-entity arrays and their bytes disagree");
-static_assert(nanorts::whole_act::kSharedOptInLimit / kBytesPerCell <= INT16_MAX && nanorts::whole_act::kSharedOptInLimit / kBytesPerEntity <= INT16_MAX, "a staged cell or slot outgrew int16");
+static_assert(nanorts::whole_act::kSharedOptInLimit / kBytesPerEntity <= INT16_MAX, "a staged slot outgrew int16");
 
 struct Unit {
     int32_t birth;
@@ -740,20 +777,22 @@ __device__ Row plan(const Lane<Slot, Cell>& lane, const uint8_t* flags, const Ca
 }
 
 struct Shared {
-    astar::Scratch scratch;
+    astar::CompactScratch scratch;
     uint8_t* flags;
     Facts* facts;
     Candidates candidates;
     Slots slots;
 
-    __device__ static Shared carve(uint64_t* shared, const Extents& size) {
+    template <bool InWorkspace>
+    __device__ static Shared carve(uint64_t* shared, const Extents& size, char* workspace) {
         Shared carved;
-        carved.scratch = astar::Scratch::carve(shared, size.cells);
-        carved.flags = carved.scratch.seen + size.cells;
-        char* const after_cells = reinterpret_cast<char*>(shared) + kBytesPerCell * size.cells;
+        carved.scratch = astar::CompactScratch::carve(shared, size.cells);
+        carved.flags = carved.scratch.state;
+        char* const after_cells = reinterpret_cast<char*>(shared) + astar::aligned(astar::compact_bytes(size.cells));
+        char* const arrays = InWorkspace ? workspace : after_cells + kLaneBytes;
         carved.facts = reinterpret_cast<Facts*>(after_cells);
-        carved.candidates = Candidates::carve(after_cells + kLaneBytes, size.entities);
-        carved.slots = Slots::carve(after_cells + kLaneBytes + kBytesPerEntity * size.entities, size.capacity);
+        carved.candidates = Candidates::carve(arrays, size.entities);
+        carved.slots = Slots::carve(arrays + kBytesPerEntity * size.entities, size.capacity);
         return carved;
     }
 };
@@ -767,7 +806,7 @@ __device__ void mark_pending_claims(const Lane<Slot, Cell>& lane, const Shared& 
     }
 
     for (int32_t cell = threadIdx.x; cell < size.cells; cell += blockDim.x) {
-        shared.scratch.top[cell] = 0;
+        shared.scratch.link[cell] = 0;
     }
 
     __syncthreads();
@@ -787,7 +826,7 @@ __device__ void mark_pending_claims(const Lane<Slot, Cell>& lane, const Shared& 
             }
 
             if (target >= 0 && target < size.cells) {
-                shared.scratch.top[target] = 1;
+                shared.scratch.link[target] = 1;
             }
         }
 
@@ -854,6 +893,7 @@ __device__ void load_own_slot(const Inputs<Slot, Cell>& in, const Lane<Slot, Cel
     }
 
     Facts* facts = shared.facts;
+    atomicMax(&facts->last_present, thread + 1);
 
     if (unit.type == kTypeBase) {
         atomicOr(&facts->any_base, 1);
@@ -877,7 +917,7 @@ template <typename Slot, typename Cell>
 __device__ void flag_cells(const Lane<Slot, Cell>& lane, const Shared& shared) {
     for (int32_t cell = threadIdx.x; cell < lane.size.cells; cell += blockDim.x) {
         const bool empty = !lane.terrain[cell] && static_cast<int32_t>(lane.entity_at[cell]) == kAbsent;
-        const bool pending = shared.scratch.top[cell] != 0;
+        const bool pending = shared.scratch.link[cell] != 0;
         shared.flags[cell] = (empty ? kEmpty : 0) | (pending ? kTaken : 0) | (empty && !pending ? kOpen : 0);
     }
 }
@@ -895,10 +935,10 @@ __device__ void find_second_worker_and_base(const Shared& shared, bool worker, U
     }
 }
 
-__device__ int32_t rank_among_present(const Slots& slots, int32_t capacity, int32_t birth) {
+__device__ int32_t rank_among_present(const Slots& slots, int32_t last_present, int32_t birth) {
     int32_t rank = 0;
 
-    for (int32_t slot = 0; slot < capacity; ++slot) {
+    for (int32_t slot = 0; slot < last_present; ++slot) {
         const int32_t born = slots.birth[slot];
         rank += born != kAbsent && born < birth;
     }
@@ -947,16 +987,17 @@ __device__ void record_row(const Shared& shared, const Entry& entry, const Unit&
 
     if (standing) {
         atomicAdd(&shared.facts->standing, 1);
+        atomicMax(&shared.facts->last_standing, thread + 1);
     }
 }
 
-__device__ int32_t queue_slot_and_settle(const Slots& slots, int32_t capacity, const Entry& entry, bool executes) {
+__device__ int32_t queue_slot_and_settle(const Slots& slots, int32_t last_standing, const Entry& entry, bool executes) {
     const int32_t thread = threadIdx.x;
     const int32_t key = executes ? entry.order : kLast;
     int32_t position = 0;
     int32_t settled = 0;
 
-    for (int32_t slot = 0; slot < capacity; ++slot) {
+    for (int32_t slot = 0; slot < last_standing; ++slot) {
         const uint8_t marks = slots.marks[slot];
         const int32_t order = slots.order[slot];
         const int32_t other_key = (marks & kExecutes) != 0 ? order : kLast;
@@ -968,74 +1009,339 @@ __device__ int32_t queue_slot_and_settle(const Slots& slots, int32_t capacity, c
     return settled;
 }
 
-__device__ void run_ordered_pass(const Shared& shared, const Extents& size, const Usage& usage) {
-    const Slots& slots = shared.slots;
-    astar::Scratch scratch = shared.scratch;
-    uint8_t* flags = shared.flags;
-    const int32_t queued = shared.facts->queued;
-    const bool moves_allowed = usage.other_within && (usage.reserved == 0u || static_cast<int32_t>(usage.reserved) <= usage.balance);
-    uint32_t kept_cost = 0;
-    int32_t kept_count = 0;
+__device__ int32_t row_words(int32_t width) {
+    return (width + kWordBits - 1) / kWordBits;
+}
 
-    for (int32_t position = 0; position < queued; ++position) {
-        __syncthreads();
+__device__ bool floods(const Extents& size) {
+    return size.cells > kFloodBudget && (kSignals + int64_t{kFloodBoards} * size.height * row_words(size.width)) * static_cast<int64_t>(sizeof(uint32_t)) <= kBytesPerEntity * size.entities;
+}
 
-        for (int32_t cell = threadIdx.x; cell < size.cells; cell += blockDim.x) {
-            scratch.clear(cell, (flags[cell] & kOpen) != 0);
+__device__ uint32_t run_fill(uint32_t passable, uint32_t seeds) {
+    return (((passable + seeds) ^ passable) & passable) | seeds;
+}
+
+template <bool InWorkspace>
+__device__ __noinline__ bool flood_reaches(uint32_t* signals, const uint8_t* state, int32_t start, int32_t target, int32_t range, int32_t width, int32_t height) {
+    const int32_t across = row_words(width);
+    const int32_t words = height * across;
+    uint32_t* const open = signals + kSignals;
+    uint32_t* const goal = open + words;
+    uint32_t* const reached = goal + words;
+    const int32_t target_x = astar::floor_mod(target, width);
+    const int32_t target_y = astar::floor_div(target, width);
+    const int32_t squared_range = static_cast<int32_t>(static_cast<uint32_t>(range) * static_cast<uint32_t>(range));
+    const int32_t lane = threadIdx.x % kWordBits;
+
+    for (int32_t word = threadIdx.x / kWordBits; word < words; word += blockDim.x / kWordBits) {
+        const int32_t y = word / across;
+        const int32_t x = (word - y * across) * kWordBits + lane;
+        const int32_t cell = y * width + x;
+        const bool inside = x < width;
+        const int32_t dx = x - target_x;
+        const int32_t dy = y - target_y;
+        const uint32_t passable = __ballot_sync(kEveryLane, inside && (state[cell] & astar::kFree) != 0);
+        const uint32_t near = __ballot_sync(kEveryLane, inside && dx * dx + dy * dy <= squared_range);
+        const uint32_t seed = __ballot_sync(kEveryLane, inside && (cell == start || (state[cell] & astar::kSeenBit) != 0));
+
+        if (lane == 0) {
+            open[word] = passable;
+            goal[word] = near;
+            reached[word] = seed;
+        }
+    }
+
+    if (threadIdx.x < kParked - kHit) {
+        signals[kHit + threadIdx.x] = 0u;
+    }
+
+    const int32_t first_row = threadIdx.x / across;
+    const int32_t first_column = threadIdx.x - first_row * across;
+    const int32_t rows_apart = blockDim.x / across;
+    const int32_t columns_apart = blockDim.x - rows_apart * across;
+    __syncthreads();
+
+    for (int32_t round = 0;; ++round) {
+        bool grew = false;
+        bool hit = false;
+        int32_t y = first_row;
+        int32_t column = first_column;
+
+        for (int32_t word = threadIdx.x; word < words; word += blockDim.x) {
+            const uint32_t was = reached[word];
+            const uint32_t passable = open[word];
+            uint32_t beside = was << 1 | was >> 1;
+
+            if (y > 0) {
+                beside |= reached[word - across];
+            }
+
+            if (y < height - 1) {
+                beside |= reached[word + across];
+            }
+
+            if (column > 0) {
+                beside |= reached[word - 1] >> (kWordBits - 1);
+            }
+
+            if (column < across - 1) {
+                beside |= reached[word + 1] << (kWordBits - 1);
+            }
+
+            const uint32_t seeds = (was | beside) & passable;
+            const uint32_t now = was | run_fill(passable, seeds) | __brev(run_fill(__brev(passable), __brev(seeds)));
+            hit = hit || (now & goal[word]) != 0u;
+
+            if (now != was) {
+                reached[word] = now;
+                grew = true;
+            }
+
+            y += rows_apart;
+            column += columns_apart;
+
+            if (column >= across) {
+                column -= across;
+                ++y;
+            }
+        }
+
+        if (hit) {
+            signals[kHit + round % 2] = 1u;
+        }
+
+        if (grew) {
+            signals[kGrew + round % 3] = 1u;
+        }
+
+        if (threadIdx.x == 0) {
+            signals[kGrew + (round + 1) % 3] = 0u;
         }
 
         __syncthreads();
+
+        if (signals[kHit + round % 2] != 0u) {
+            return true;
+        }
+
+        if (signals[kGrew + round % 3] == 0u) {
+            return false;
+        }
+    }
+}
+
+__device__ void settle_row(const Slots& slots, uint8_t* flags, const Extents& size, const Usage& usage, bool moves_allowed, int32_t slot, const astar::Path& path, uint32_t& kept_cost, int32_t& kept_count) {
+    const int32_t start = slots.start[slot];
+    const bool stepped = path.step != astar::kAbsent;
+    int32_t selector = kFellBack;
+    int32_t direction = kAbsent;
+    bool eligible = (slots.marks[slot] & kEligible) != 0;
+    int32_t claim = slots.claim[slot];
+    int32_t cost = slots.cost[slot];
+
+    if (stepped && moves_allowed) {
+        selector = kMoved;
+        direction = path.step;
+        eligible = true;
+        claim = neighbour(start, direction, size.width);
+        cost = 0;
+    } else if (stepped) {
+        selector = kBlocked;
+        eligible = false;
+        claim = kAbsent;
+        cost = 0;
+    }
+
+    const bool on_board = claim >= 0 && claim < size.cells;
+    const bool conflicting = on_board && (flags[claim] & kTaken) != 0;
+    const bool overdrawn = cost > 0 && static_cast<int32_t>(usage.reserved + kept_cost + static_cast<uint32_t>(cost)) > usage.balance;
+    const bool kept = eligible && !conflicting && !overdrawn;
+
+    if (on_board) {
+        flags[claim] = (flags[claim] & ~kOpen) | (kept ? kTaken : 0);
+    }
+
+    slots.rank[slot] = static_cast<int16_t>(kept ? kept_count : kAbsent);
+    slots.selector[slot] = static_cast<uint8_t>(selector);
+    slots.direction[slot] = static_cast<int8_t>(direction);
+
+    if (kept) {
+        kept_cost += static_cast<uint32_t>(cost);
+        ++kept_count;
+    }
+}
+
+__device__ void remember_exhausted(uint8_t* state, int32_t cells) {
+    constexpr uint32_t kSeen = 0x01010101u * astar::kSeenBit;
+    uint4* words = reinterpret_cast<uint4*>(state);
+    const int32_t whole = cells / static_cast<int32_t>(sizeof(uint4));
+
+    for (int32_t at = threadIdx.x; at < whole; at += blockDim.x) {
+        uint4 word = words[at];
+        word.x = (word.x & ~kSeen) | ((word.x & kSeen) << kRememberShift);
+        word.y = (word.y & ~kSeen) | ((word.y & kSeen) << kRememberShift);
+        word.z = (word.z & ~kSeen) | ((word.z & kSeen) << kRememberShift);
+        word.w = (word.w & ~kSeen) | ((word.w & kSeen) << kRememberShift);
+        words[at] = word;
+    }
+
+    for (int32_t cell = whole * static_cast<int32_t>(sizeof(uint4)) + threadIdx.x; cell < cells; cell += blockDim.x) {
+        const uint8_t was = state[cell];
+        state[cell] = static_cast<uint8_t>((was & ~astar::kSeenBit) | ((was & astar::kSeenBit) << kRememberShift));
+    }
+}
+
+__device__ astar::Path answered(const uint8_t* state, const Extents& size, int32_t start, int32_t goal, int32_t radius, uint8_t exhausted) {
+    const astar::Path searched{astar::kUnfinished, astar::kAbsent, astar::kAbsent, 0};
+    const astar::Path unreached{0, astar::kAbsent, astar::kAbsent, 0};
+
+    if (start < 0 || start >= size.cells || radius < 0 || radius > kAnsweredRange) {
+        return searched;
+    }
+
+    const int32_t width = size.width;
+    const int32_t target_x = astar::floor_mod(goal, width);
+    const int32_t target_y = astar::floor_div(goal, width);
+    const int32_t start_x = astar::floor_mod(start, width);
+    const int32_t start_y = astar::floor_div(start, width);
+    const int32_t squared = radius * radius;
+
+    if ((start_x - target_x) * (start_x - target_x) + (start_y - target_y) * (start_y - target_y) <= squared) {
+        return astar::Path{1, astar::kAbsent, 0, 1};
+    }
+
+    uint8_t inside = 0;
+
+    for (int32_t dy = -radius; dy <= radius; ++dy) {
+        for (int32_t dx = -radius; dx <= radius; ++dx) {
+            const int32_t x = target_x + dx;
+            const int32_t y = target_y + dy;
+
+            if (dx * dx + dy * dy <= squared && x >= 0 && x < width && y >= 0 && y < size.height) {
+                inside |= state[y * width + x];
+            }
+
+            if ((inside & astar::kFree) != 0 && (exhausted == 0 || (inside & exhausted) != 0)) {
+                return searched;
+            }
+        }
+    }
+
+    if ((inside & astar::kFree) == 0) {
+        return unreached;
+    }
+
+    const uint8_t up = start_y > 0 ? state[start - width] : uint8_t{0};
+    const uint8_t right = start_x < width - 1 ? state[start + 1] : uint8_t{0};
+    const uint8_t down = start_y < size.height - 1 ? state[start + width] : uint8_t{0};
+    const uint8_t left = start_x > 0 ? state[start - 1] : uint8_t{0};
+    const auto closed = [exhausted](uint8_t cell) { return (cell & astar::kFree) == 0 || (cell & exhausted) != 0; };
+    return closed(up) && closed(right) && closed(down) && closed(left) ? unreached : searched;
+}
+
+__device__ int32_t settle_answered(const Slots& slots, uint8_t* flags, const Extents& size, const Usage& usage, bool moves_allowed, int32_t position, int32_t queued, uint8_t exhausted, uint32_t& kept_cost, int32_t& kept_count) {
+    for (; position < queued && size.cells <= kFloodBudget; ++position) {
+        const int32_t slot = slots.queue[position];
+        const astar::Path path = answered(flags, size, slots.start[slot], slots.goal[slot], slots.radius[slot], exhausted);
+
+        if (path.found == astar::kUnfinished) {
+            break;
+        }
+
+        settle_row(slots, flags, size, usage, moves_allowed, slot, path, kept_cost, kept_count);
+    }
+
+    return position;
+}
+
+template <bool kAnswers, bool InWorkspace>
+__device__ void run_ordered_pass(const Shared& shared, const Extents& size, const Usage& usage) {
+    const Slots& slots = shared.slots;
+    astar::CompactScratch scratch = shared.scratch;
+    uint8_t* flags = shared.flags;
+    Facts* const facts = shared.facts;
+    uint32_t* const signals = reinterpret_cast<uint32_t*>(shared.candidates.birth);
+    astar::Search* const parked = reinterpret_cast<astar::Search*>(signals + kParked);
+    const bool flooded = floods(size);
+    const int32_t queued = facts->queued;
+    const bool moves_allowed = usage.other_within && (usage.reserved == 0u || static_cast<int32_t>(usage.reserved) <= usage.balance);
+    uint32_t kept_cost = 0;
+    int32_t kept_count = 0;
+    int32_t position = -1;
+    uint8_t exhausted = 0;
+
+    if (flooded && threadIdx.x == 0) {
+        signals[kTriggered] = 0u;
+    }
+
+    if constexpr (kAnswers) {
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            facts->position = settle_answered(slots, flags, size, usage, moves_allowed, 0, queued, exhausted, kept_cost, kept_count);
+        }
+    }
+
+    while (true) {
+        __syncthreads();
+        const bool paused = flooded && signals[kTriggered] != 0u;
+        bool reached = false;
+
+        if constexpr (kAnswers) {
+            position = facts->position;
+        }
+
+        if (paused) {
+            const int32_t slot = slots.queue[position];
+            reached = flood_reaches<InWorkspace>(signals, scratch.state, slots.start[slot], slots.goal[slot], slots.radius[slot], size.width, size.height);
+        } else {
+            if constexpr (!kAnswers) {
+                ++position;
+            }
+
+            if (position == queued) {
+                break;
+            }
+
+            if (kAnswers && facts->exhausted != 0) {
+                remember_exhausted(scratch.state, size.cells);
+            } else {
+                scratch.clear_seen(size.cells);
+            }
+
+            __syncthreads();
+        }
 
         if (threadIdx.x != 0) {
             continue;
         }
 
         const int32_t slot = slots.queue[position];
-        const int32_t start = slots.start[slot];
-        const astar::Path path = astar::search(scratch, start, slots.goal[slot], slots.radius[slot], size.width, size.height);
-        const bool stepped = path.step != astar::kAbsent;
-        int32_t selector = kFellBack;
-        int32_t direction = kAbsent;
-        bool eligible = (slots.marks[slot] & kEligible) != 0;
-        int32_t claim = slots.claim[slot];
-        int32_t cost = slots.cost[slot];
+        astar::Search search = paused ? *parked : astar::begin(scratch, slots.start[slot], slots.goal[slot], slots.radius[slot], size.width, size.height);
+        const astar::Path path = paused && !reached ? astar::Path{0, astar::kAbsent, astar::kAbsent, search.pops} : astar::advance(scratch, search, size.width, size.height, flooded && !paused ? kFloodBudget : kWholeSearch);
 
-        if (stepped && moves_allowed) {
-            selector = kMoved;
-            direction = path.step;
-            eligible = true;
-            claim = neighbour(start, direction, size.width);
-            cost = 0;
-        } else if (stepped) {
-            selector = kBlocked;
-            eligible = false;
-            claim = kAbsent;
-            cost = 0;
+        if (flooded) {
+            signals[kTriggered] = path.found == astar::kUnfinished ? 1u : 0u;
+            *parked = search;
         }
 
-        const bool on_board = claim >= 0 && claim < size.cells;
-        const bool conflicting = on_board && (flags[claim] & kTaken) != 0;
-        const bool overdrawn = cost > 0 && static_cast<int32_t>(usage.reserved + kept_cost + static_cast<uint32_t>(cost)) > usage.balance;
-        const bool kept = eligible && !conflicting && !overdrawn;
+        if (path.found != astar::kUnfinished) {
+            settle_row(slots, flags, size, usage, moves_allowed, slot, path, kept_cost, kept_count);
 
-        if (on_board) {
-            flags[claim] = (flags[claim] & ~kOpen) | (kept ? kTaken : 0);
-        }
+            if constexpr (kAnswers) {
+                const bool emptied = path.found == 0 && search.open == 0;
+                facts->position = settle_answered(slots, flags, size, usage, moves_allowed, position + 1, queued, emptied ? exhausted | astar::kSeenBit : exhausted, kept_cost, kept_count);
+                facts->exhausted = emptied ? 1 : 0;
 
-        slots.rank[slot] = static_cast<int16_t>(kept ? kept_count : kAbsent);
-        slots.selector[slot] = static_cast<uint8_t>(selector);
-        slots.direction[slot] = static_cast<int8_t>(direction);
-
-        if (kept) {
-            kept_cost += static_cast<uint32_t>(cost);
-            ++kept_count;
+                if (emptied) {
+                    exhausted = kExhausted;
+                }
+            }
         }
     }
 
-    __syncthreads();
-
     if (threadIdx.x == 0) {
-        shared.facts->kept_count = kept_count;
+        facts->kept_count = kept_count;
     }
 }
 
@@ -1095,14 +1401,13 @@ __device__ void write_carry(const Outputs& out, int64_t lane_index, int32_t capa
     out.trained[at] = standing && (entry.trained || (executes && (entry.kind == kTrain || entry.kind == kTrainDirection)));
 }
 
-template <typename Slot, typename Cell>
-__global__ void __launch_bounds__(nanorts::whole_act::kMaxThreads) act_kernel(Inputs<Slot, Cell> in, Outputs out, Extents size, Strategy strategy) {
-    extern __shared__ uint64_t memory[];
-    const int64_t lane_index = blockIdx.x;
+template <typename Slot, typename Cell, int Bound, bool InWorkspace>
+__device__ __forceinline__ void act_lane(const Inputs<Slot, Cell>& in, const Outputs& out, const Extents& size, const Strategy& strategy, int64_t lane_index, char* workspace) {
+    extern __shared__ __align__(16) uint64_t memory[];
     const int32_t capacity = size.capacity;
     const bool owns = static_cast<int32_t>(threadIdx.x) < capacity;
     const Lane<Slot, Cell> lane(in, lane_index, size);
-    const Shared shared = Shared::carve(memory, size);
+    const Shared shared = Shared::carve<InWorkspace>(memory, size, InWorkspace ? workspace + lane_index * workspace_bytes(size.capacity, size.entities) : nullptr);
     Facts* facts = shared.facts;
     const int32_t own = gathered(lane.player, nanorts::whole_act::kPlayers);
     const int32_t other = gathered(1 - lane.player, nanorts::whole_act::kPlayers);
@@ -1123,7 +1428,7 @@ __global__ void __launch_bounds__(nanorts::whole_act::kMaxThreads) act_kernel(In
     find_second_worker_and_base(shared, worker, unit);
 
     if (owns) {
-        unit.rank = rank_among_present(shared.slots, capacity, unit.birth);
+        unit.rank = rank_among_present(shared.slots, facts->last_present, unit.birth);
     }
 
     const int32_t count = facts->candidate_count;
@@ -1147,9 +1452,10 @@ __global__ void __launch_bounds__(nanorts::whole_act::kMaxThreads) act_kernel(In
     }
 
     __syncthreads();
-    const int32_t settled = owns ? queue_slot_and_settle(shared.slots, capacity, entry, executes) : 0;
+    const int32_t last_standing = facts->last_standing;
+    const int32_t settled = static_cast<int32_t>(threadIdx.x) < last_standing ? queue_slot_and_settle(shared.slots, last_standing, entry, executes) : 0;
 
-    run_ordered_pass(shared, size, usage);
+    run_ordered_pass<Bound <= nanorts::whole_act::kMaxThreads, InWorkspace>(shared, size, usage);
 
     Desire decided;
     int32_t rank = kAbsent;
@@ -1171,8 +1477,9 @@ __global__ void __launch_bounds__(nanorts::whole_act::kMaxThreads) act_kernel(In
     }
 
     int32_t filler_rank = 0;
+    const int32_t last_present = facts->last_present;
 
-    for (int32_t slot = 0; slot < capacity; ++slot) {
+    for (int32_t slot = 0; slot < last_present; ++slot) {
         filler_rank += (shared.slots.marks[slot] & kFiller) != 0 && shared.slots.birth[slot] < unit.birth;
     }
 
@@ -1184,10 +1491,108 @@ __global__ void __launch_bounds__(nanorts::whole_act::kMaxThreads) act_kernel(In
     }
 }
 
-template <typename Slot, typename Cell>
-ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, const Outputs& outputs, const Extents& size, const Strategy& strategy, int64_t lanes) {
-    Inputs<Slot, Cell> in{};
+template <typename Slot, typename Cell, int Bound, bool InWorkspace>
+__global__ void __launch_bounds__(Bound) act_kernel(Inputs<Slot, Cell> in, Outputs out, Extents size, Strategy strategy, const int32_t* order, char* workspace) {
+    act_lane<Slot, Cell, Bound, InWorkspace>(in, out, size, strategy, order == nullptr ? int64_t{blockIdx.x} : int64_t{order[int64_t{blockIdx.x} * kScratchColumns]}, workspace);
+}
 
+template <typename Slot, typename Cell>
+__global__ void __launch_bounds__(kKeyWarps * kWordBits) key_kernel(Inputs<Slot, Cell> in, Extents size, int64_t lanes, int32_t* scratch) {
+    const int64_t lane_index = int64_t{blockIdx.x} * kKeyWarps + threadIdx.x / kWordBits;
+
+    if (lane_index >= lanes) {
+        return;
+    }
+
+    const int32_t* birth = in.state.birth.at(lane_index);
+    const int8_t* pending_kind = in.state.pending_kind.at(lane_index);
+    const int32_t first = clip(size.neutral + in.player.at(lane_index)[0] * size.capacity, 0, size.entities - size.capacity);
+    int32_t available = 0;
+
+    for (int32_t slot = threadIdx.x % kWordBits; slot < size.capacity; slot += kWordBits) {
+        available += birth[first + slot] != kAbsent && pending_kind[first + slot] == kKindAbsent;
+    }
+
+    available = __reduce_add_sync(kEveryLane, available);
+
+    if (threadIdx.x % kWordBits == 0) {
+        scratch[lane_index * kScratchColumns + kKeyColumn] = min(available, kOrderKeys - 1);
+    }
+}
+
+__global__ void __launch_bounds__(kOrderKeys) order_kernel(int32_t* scratch, int64_t lanes) {
+    __shared__ int32_t start[kOrderKeys];
+    __shared__ int32_t warp_totals[kOrderKeys / kWordBits];
+    const int32_t key = kOrderKeys - 1 - static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = threadIdx.x % kWordBits;
+    start[threadIdx.x] = 0;
+    __syncthreads();
+
+    for (int64_t at = threadIdx.x; at < lanes; at += blockDim.x) {
+        atomicAdd(&start[scratch[at * kScratchColumns + kKeyColumn]], 1);
+    }
+
+    __syncthreads();
+    const int32_t count = start[key];
+    int32_t running = count;
+
+    for (int32_t apart = 1; apart < kWordBits; apart *= 2) {
+        const int32_t below = __shfl_up_sync(kEveryLane, running, apart);
+        running += lane >= apart ? below : 0;
+    }
+
+    if (lane == kWordBits - 1) {
+        warp_totals[threadIdx.x / kWordBits] = running;
+    }
+
+    __syncthreads();
+
+    if (threadIdx.x < kWordBits) {
+        int32_t total = warp_totals[threadIdx.x];
+
+        for (int32_t apart = 1; apart < kWordBits; apart *= 2) {
+            const int32_t below = __shfl_up_sync(kEveryLane, total, apart);
+            total += lane >= apart ? below : 0;
+        }
+
+        warp_totals[threadIdx.x] = total;
+    }
+
+    __syncthreads();
+    const int32_t warp = threadIdx.x / kWordBits;
+    start[key] = running - count + (warp > 0 ? warp_totals[warp - 1] : 0);
+    __syncthreads();
+
+    for (int64_t at = threadIdx.x; at < lanes; at += blockDim.x) {
+        const int32_t placed = atomicAdd(&start[scratch[at * kScratchColumns + kKeyColumn]], 1);
+        scratch[int64_t{placed} * kScratchColumns + kOrderColumn] = static_cast<int32_t>(at);
+    }
+}
+
+constexpr int kGroupsPerLaunch = 16;
+
+template <typename Slot, typename Cell>
+struct Groups {
+    Inputs<Slot, Cell> in[kGroupsPerLaunch];
+    Outputs out[kGroupsPerLaunch];
+    Strategy strategy[kGroupsPerLaunch];
+    uint32_t first_block[kGroupsPerLaunch];
+};
+
+template <typename Slot, typename Cell, int Bound>
+__global__ void __launch_bounds__(Bound) act_groups_kernel(const __grid_constant__ Groups<Slot, Cell> groups, Extents size) {
+    int32_t group = 0;
+
+#pragma unroll
+    for (int32_t later = 1; later < kGroupsPerLaunch; ++later) {
+        group += blockIdx.x >= groups.first_block[later];
+    }
+
+    act_lane<Slot, Cell, Bound, false>(groups.in[group], groups.out[group], size, groups.strategy[group], blockIdx.x - groups.first_block[group], nullptr);
+}
+
+template <typename Slot, typename Cell>
+ffi::Error bind_inputs(nanorts::whole_act::Operands& operands, const Extents& size, Inputs<Slot, Cell>& in) {
     if (auto e = nanorts::whole_act::bind_state(operands, size, in.state); e.failure()) {
         return e;
     }
@@ -1210,7 +1615,27 @@ ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, c
         return e;
     }
 
-    if (auto e = operands.next(int64_t{1}, in.next_order); e.failure()) {
+    return operands.next(int64_t{1}, in.next_order);
+}
+
+int64_t one_wave(const void* kernel, int threads, int64_t shared) {
+    int device = 0;
+    int processors = 0;
+    int blocks = 0;
+
+    if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, static_cast<size_t>(shared)) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+
+    return int64_t{blocks} * processors;
+}
+
+template <typename Slot, typename Cell, int Bound>
+ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, const Outputs& outputs, const Extents& size, const Strategy& strategy, int64_t lanes, int32_t* scratch, char* workspace) {
+    Inputs<Slot, Cell> in{};
+
+    if (auto e = bind_inputs(operands, size, in); e.failure()) {
         return e;
     }
 
@@ -1218,37 +1643,72 @@ ffi::Error launch(cudaStream_t stream, nanorts::whole_act::Operands& operands, c
     const int64_t shared = shared_bytes(size.cells, size.capacity, size.entities);
     static nanorts::whole_act::SharedOptIn opt_in;
 
-    if (auto e = opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell>), shared); e.failure()) {
+    if (auto e = opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell, Bound, false>), shared); e.failure()) {
         return e;
     }
 
-    act_kernel<Slot, Cell><<<static_cast<unsigned>(lanes), threads, static_cast<size_t>(shared), stream>>>(in, outputs, size, strategy);
+    const int32_t* order = nullptr;
+    const int64_t wave = size.cells > kFloodBudget ? one_wave(nanorts::kernel(act_kernel<Slot, Cell, Bound, false>), threads, shared) : 0;
+
+    if (wave > 0 && lanes > wave) {
+        key_kernel<Slot, Cell><<<static_cast<unsigned>((lanes + kKeyWarps - 1) / kKeyWarps), kKeyWarps * kWordBits, 0, stream>>>(in, size, lanes, scratch);
+
+        if (ffi::Error error = nanorts::launched(); error.failure()) {
+            return error;
+        }
+
+        order_kernel<<<1, kOrderKeys, 0, stream>>>(scratch, lanes);
+
+        if (ffi::Error error = nanorts::launched(); error.failure()) {
+            return error;
+        }
+
+        order = scratch + kOrderColumn;
+    }
+
+    if constexpr (Bound > nanorts::whole_act::kMaxThreads) {
+        if (workspace != nullptr && wave > 0 && lanes > kWorkspaceWaves * wave) {
+            const int64_t kept = workspace_shared_bytes(size.cells);
+            static nanorts::whole_act::SharedOptIn workspace_opt_in;
+
+            if (auto e = workspace_opt_in.allow(operands, nanorts::kernel(act_kernel<Slot, Cell, Bound, true>), kept); e.failure()) {
+                return e;
+            }
+
+            if (one_wave(nanorts::kernel(act_kernel<Slot, Cell, Bound, true>), threads, kept) > wave) {
+                act_kernel<Slot, Cell, Bound, true><<<static_cast<unsigned>(lanes), threads, static_cast<size_t>(kept), stream>>>(in, outputs, size, strategy, order, workspace);
+                return nanorts::launched();
+            }
+        }
+    }
+
+    act_kernel<Slot, Cell, Bound, false><<<static_cast<unsigned>(lanes), threads, static_cast<size_t>(shared), stream>>>(in, outputs, size, strategy, order, nullptr);
     return nanorts::launched();
 }
 
 constexpr int64_t kReadOperands = nanorts::whole_act::kStateOperands + 2;
 constexpr int64_t kCarryLeaves = kEntryRows + 2;
+constexpr int64_t kOperands = kReadOperands + kCarryLeaves;
+constexpr int64_t kResults = kCarryLeaves + 1;
 
-ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets results, std::string_view build_id, int64_t code, int64_t trained) {
-    constexpr std::string_view kTarget = "nanorts_abstraction_act";
+struct Call {
+    Extents size{};
+    ffi::DataType slot = ffi::DataType::INVALID;
+    ffi::DataType cell = ffi::DataType::INVALID;
+    int64_t lanes = 0;
+    Outputs outputs{};
+    Strategy strategy{};
+};
 
-    if (ffi::Error error = nanorts::check_build_id(build_id); error.failure()) {
-        return error;
-    }
-
-    if (args.size() != kReadOperands + kCarryLeaves || results.size() != kCarryLeaves + 1) {
-        return ffi::Error::InvalidArgument(
-            "nanorts_abstraction_act takes the State leaves, the unit table, the player and "
-            "the carry, and returns the carry and the Commands");
-    }
-
-    auto commands = results.get<ffi::AnyBuffer>(kCarryLeaves);
+ffi::Error bind_call(std::string_view target, ffi::RemainingArgs args, ffi::RemainingRets results, int64_t group, int64_t code, int64_t trained, Call& call) {
+    const int64_t first_result = group * kResults;
+    auto commands = results.get<ffi::AnyBuffer>(first_result + kCarryLeaves);
 
     if (!commands.has_value()) {
         return commands.error();
     }
 
-    ffi::AnyBuffer table_rows = *args.get<ffi::AnyBuffer>(nanorts::whole_act::kStateOperands);
+    ffi::AnyBuffer table_rows = *args.get<ffi::AnyBuffer>(group * kOperands + nanorts::whole_act::kStateOperands);
     const auto issued = (*commands)->dimensions();
     const auto table = table_rows.dimensions();
 
@@ -1257,12 +1717,10 @@ ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets 
     }
 
     const int64_t lanes = issued[0];
-    nanorts::whole_act::Operands operands(kTarget, args, lanes);
-    Extents size{};
-    ffi::DataType slot = ffi::DataType::INVALID;
-    ffi::DataType cell = ffi::DataType::INVALID;
+    nanorts::whole_act::Operands operands(target, args, lanes, group * kOperands);
+    Extents& size = call.size;
 
-    if (auto e = nanorts::whole_act::read_state(operands, size, slot, cell); e.failure()) {
+    if (auto e = nanorts::whole_act::read_state(operands, size, call.slot, call.cell); e.failure()) {
         return e;
     }
 
@@ -1271,53 +1729,225 @@ ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets 
     size.types = static_cast<int32_t>(table[1]);
     const int64_t shared = shared_bytes(size.cells, size.capacity, size.entities);
 
-    if (size.cells <= 0 || size.capacity <= 0 || size.neutral < 0 || size.types <= 0 || shared > nanorts::whole_act::kSharedOptInLimit || nanorts::whole_act::threads_for(size.capacity) > nanorts::whole_act::kMaxThreads || (code != kWorkerRush && code != kBarracksRush && code != kWorkerDefense && code != kBarracksDefense) || (trains_at_barracks(code) && (trained < 0 || trained >= size.types)) || size.types <= kTypeWorker) {
+    if (size.cells <= 0 || size.cells > INT16_MAX || size.width > astar::kMaxSide || size.height > astar::kMaxSide || size.capacity <= 0 || size.neutral < 0 || size.types <= 0 || shared > nanorts::whole_act::kSharedOptInLimit || nanorts::whole_act::threads_for(size.capacity) > nanorts::whole_act::kBigMaxThreads || (code != kWorkerRush && code != kBarracksRush && code != kWorkerDefense && code != kBarracksDefense) || (trains_at_barracks(code) && (trained < 0 || trained >= size.types)) || size.types <= kTypeWorker) {
         return ffi::Error::InvalidArgument(
-            "a strategy and trained type the table holds, over a lane whose act fits one "
-            "block's threads and shared memory");
+            "a strategy and trained type the table holds, over a field of at most 255 cells "
+            "a side and 32,767 cells whose act fits one block's threads and shared memory");
     }
 
-    Outputs outputs{};
+    Outputs& outputs = call.outputs;
 
     for (int k = 0; k < kEntryRows; ++k) {
-        if (auto e = nanorts::whole_act::carry_result(operands, results, k, kReadOperands + k, lanes, size.capacity, outputs.entries[k]); e.failure()) {
+        if (auto e = nanorts::whole_act::carry_result(operands, results, first_result + k, kReadOperands + k, lanes, size.capacity, outputs.entries[k]); e.failure()) {
             return e;
         }
     }
 
-    if (auto e = nanorts::whole_act::carry_result(operands, results, kEntryRows, kReadOperands + kEntryRows, lanes, size.capacity, outputs.trained); e.failure()) {
+    if (auto e = nanorts::whole_act::carry_result(operands, results, first_result + kEntryRows, kReadOperands + kEntryRows, lanes, size.capacity, outputs.trained); e.failure()) {
         return e;
     }
 
-    if (auto e = nanorts::whole_act::carry_result(operands, results, kEntryRows + 1, kReadOperands + kEntryRows + 1, lanes, 1, outputs.next_order); e.failure()) {
+    if (auto e = nanorts::whole_act::carry_result(operands, results, first_result + kEntryRows + 1, kReadOperands + kEntryRows + 1, lanes, 1, outputs.next_order); e.failure()) {
         return e;
     }
 
     outputs.commands = static_cast<int32_t*>((*commands)->untyped_data());
+    call.lanes = lanes;
+    call.strategy = Strategy{static_cast<int32_t>(code), static_cast<int32_t>(trains_at_barracks(code) ? trained : kAbsent)};
+    return ffi::Error::Success();
+}
 
-    if (lanes == 0) {
+ffi::Error Act(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets results, std::string_view build_id, int64_t code, int64_t trained) {
+    constexpr std::string_view kTarget = "nanorts_abstraction_act";
+
+    if (ffi::Error error = nanorts::check_build_id(build_id); error.failure()) {
+        return error;
+    }
+
+    if (args.size() != kOperands || (results.size() != kResults + 1 && results.size() != kResults + 2)) {
+        return ffi::Error::InvalidArgument(
+            "nanorts_abstraction_act takes the State leaves, the unit table, the player and "
+            "the carry, and returns the carry, the Commands, an int32 [lanes, 2] scratch and "
+            "optionally an int32 per-lane workspace");
+    }
+
+    Call call;
+
+    if (auto e = bind_call(kTarget, args, results, 0, code, trained, call); e.failure()) {
+        return e;
+    }
+
+    if (call.lanes == 0) {
         return ffi::Error::Success();
     }
 
-    const Strategy strategy{static_cast<int32_t>(code), static_cast<int32_t>(trains_at_barracks(code) ? trained : kAbsent)};
-    using ffi::DataType;
+    auto scratch = results.get<ffi::AnyBuffer>(kResults);
 
-    if (slot == DataType::S16 && cell == DataType::S16) {
-        return launch<int16_t, int16_t>(stream, operands, outputs, size, strategy, lanes);
+    if (!scratch.has_value()) {
+        return scratch.error();
     }
 
-    if (slot == DataType::S16) {
-        return launch<int16_t, int32_t>(stream, operands, outputs, size, strategy, lanes);
+    if ((*scratch)->element_type() != ffi::S32 || static_cast<int64_t>((*scratch)->size_bytes()) != call.lanes * kScratchColumns * static_cast<int64_t>(sizeof(int32_t))) {
+        return ffi::Error::InvalidArgument("nanorts_abstraction_act: the scratch is int32 [lanes, 2]");
     }
 
-    if (cell == DataType::S16) {
-        return launch<int32_t, int16_t>(stream, operands, outputs, size, strategy, lanes);
+    int32_t* rows = static_cast<int32_t*>((*scratch)->untyped_data());
+    char* workspace = nullptr;
+
+    if (results.size() == kResults + 2) {
+        auto requested = results.get<ffi::AnyBuffer>(kResults + 1);
+
+        if (!requested.has_value()) {
+            return requested.error();
+        }
+
+        if ((*requested)->element_type() != ffi::S32 || static_cast<int64_t>((*requested)->size_bytes()) != call.lanes * workspace_bytes(call.size.capacity, call.size.entities)) {
+            return ffi::Error::InvalidArgument("nanorts_abstraction_act: the workspace is int32 [lanes, " + std::to_string(workspace_bytes(call.size.capacity, call.size.entities) / static_cast<int64_t>(sizeof(int32_t))) + "]");
+        }
+
+        workspace = static_cast<char*>((*requested)->untyped_data());
     }
 
-    return launch<int32_t, int32_t>(stream, operands, outputs, size, strategy, lanes);
+    nanorts::whole_act::Operands operands(kTarget, args, call.lanes);
+    return nanorts::whole_act::with_instance<nanorts::whole_act::kBigMaxThreads>(call.slot, call.cell, call.size.capacity, [&](auto slot_type, auto cell_type, auto bound) {
+        return launch<decltype(slot_type), decltype(cell_type), decltype(bound)::value>(stream, operands, call.outputs, call.size, call.strategy, call.lanes, rows, workspace);
+    });
 }
 
-const nanorts::Kernels nanorts_abstraction_act_kernels("nanorts_abstraction_act", {nanorts::kernel(act_kernel<int16_t, int16_t>), nanorts::kernel(act_kernel<int16_t, int32_t>), nanorts::kernel(act_kernel<int32_t, int16_t>), nanorts::kernel(act_kernel<int32_t, int32_t>)});
+bool same_extents(const Extents& a, const Extents& b) {
+    return a.width == b.width && a.height == b.height && a.cells == b.cells && a.entities == b.entities && a.neutral == b.neutral && a.capacity == b.capacity && a.types == b.types;
+}
+
+int heaviest_first(int64_t code) {
+    return code == kWorkerRush ? 0 : code == kWorkerDefense ? 1 : code == kBarracksRush ? 2 : 3;
+}
+
+template <typename Slot, typename Cell, int Bound>
+ffi::Error launch_groups(cudaStream_t stream, std::string_view target, ffi::RemainingArgs args, const std::vector<Call>& calls, const std::vector<int64_t>& order) {
+    const Extents& size = calls[0].size;
+    const int threads = nanorts::whole_act::threads_for(size.capacity);
+    const int64_t shared = shared_bytes(size.cells, size.capacity, size.entities);
+    static nanorts::whole_act::SharedOptIn opt_in;
+    Groups<Slot, Cell> table{};
+
+    for (size_t chunk = 0; chunk < order.size(); chunk += kGroupsPerLaunch) {
+        int64_t blocks = 0;
+
+        for (int group = 0; group < kGroupsPerLaunch; ++group) {
+            if (chunk + group >= order.size()) {
+                table.first_block[group] = UINT32_MAX;
+                continue;
+            }
+
+            const int64_t index = order[chunk + group];
+            const Call& call = calls[static_cast<size_t>(index)];
+            nanorts::whole_act::Operands operands(target, args, call.lanes, index * kOperands);
+
+            if (auto e = bind_inputs(operands, size, table.in[group]); e.failure()) {
+                return e;
+            }
+
+            if (group == 0) {
+                if (auto e = opt_in.allow(operands, nanorts::kernel(act_groups_kernel<Slot, Cell, Bound>), shared); e.failure()) {
+                    return e;
+                }
+            }
+
+            table.out[group] = call.outputs;
+            table.strategy[group] = call.strategy;
+            table.first_block[group] = static_cast<uint32_t>(blocks);
+            blocks += call.lanes;
+
+            if (blocks > INT32_MAX) {
+                return ffi::Error::InvalidArgument(std::string(target) + ": one launch holds at most 2^31 - 1 lanes");
+            }
+        }
+
+        act_groups_kernel<Slot, Cell, Bound><<<static_cast<unsigned>(blocks), threads, static_cast<size_t>(shared), stream>>>(table, size);
+
+        if (ffi::Error error = nanorts::launched(); error.failure()) {
+            return error;
+        }
+    }
+
+    return ffi::Error::Success();
+}
+
+ffi::Error ActGroups(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets results, ffi::Dictionary attributes) {
+    constexpr std::string_view kTarget = "nanorts_abstraction_act_groups";
+    auto build_id = attributes.get<std::string_view>("build_id");
+
+    if (build_id.has_error()) {
+        return build_id.error();
+    }
+
+    if (ffi::Error error = nanorts::check_build_id(*build_id); error.failure()) {
+        return error;
+    }
+
+    auto counted = attributes.get<int64_t>("groups");
+
+    if (counted.has_error()) {
+        return counted.error();
+    }
+
+    const int64_t groups = *counted;
+
+    if (groups < 1 || static_cast<int64_t>(args.size()) != groups * kOperands || static_cast<int64_t>(results.size()) != groups * kResults) {
+        return ffi::Error::InvalidArgument(
+            "nanorts_abstraction_act_groups takes, per group, the State leaves, the unit "
+            "table, the player and the carry, with its strategy and trained type as the attributes "
+            "strategy_<group> and trained_<group>, and returns the carry and the Commands");
+    }
+
+    std::vector<Call> calls(static_cast<size_t>(groups));
+    std::vector<int64_t> codes(static_cast<size_t>(groups));
+    std::vector<int64_t> order;
+
+    for (int64_t group = 0; group < groups; ++group) {
+        auto code = attributes.get<int64_t>("strategy_" + std::to_string(group));
+        auto trained = attributes.get<int64_t>("trained_" + std::to_string(group));
+
+        if (code.has_error()) {
+            return code.error();
+        }
+
+        if (trained.has_error()) {
+            return trained.error();
+        }
+
+        Call& call = calls[static_cast<size_t>(group)];
+
+        if (auto e = bind_call(kTarget, args, results, group, *code, *trained, call); e.failure()) {
+            return e;
+        }
+
+        if (!same_extents(call.size, calls[0].size) || call.slot != calls[0].slot || call.cell != calls[0].cell) {
+            return ffi::Error::InvalidArgument("nanorts_abstraction_act_groups: the groups' Buckets disagree");
+        }
+
+        codes[static_cast<size_t>(group)] = *code;
+
+        if (call.lanes > 0) {
+            order.push_back(group);
+        }
+    }
+
+    if (order.empty()) {
+        return ffi::Error::Success();
+    }
+
+    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) { return heaviest_first(codes[static_cast<size_t>(a)]) < heaviest_first(codes[static_cast<size_t>(b)]); });
+    return nanorts::whole_act::with_instance<nanorts::whole_act::kBigMaxThreads>(calls[0].slot, calls[0].cell, calls[0].size.capacity, [&](auto slot_type, auto cell_type, auto bound) {
+        return launch_groups<decltype(slot_type), decltype(cell_type), decltype(bound)::value>(stream, kTarget, args, calls, order);
+    });
+}
+
+const nanorts::Kernels nanorts_abstraction_act_kernels("nanorts_abstraction_act", nanorts::whole_act::instances<nanorts::whole_act::kBigMaxThreads>([](auto slot, auto cell, auto bound) { return nanorts::kernel(act_kernel<decltype(slot), decltype(cell), decltype(bound)::value, false>); }));
+
+const nanorts::Kernels nanorts_abstraction_act_workspace_kernels("nanorts_abstraction_act", {nanorts::kernel(act_kernel<int16_t, int16_t, nanorts::whole_act::kBigMaxThreads, true>), nanorts::kernel(act_kernel<int16_t, int32_t, nanorts::whole_act::kBigMaxThreads, true>), nanorts::kernel(act_kernel<int32_t, int16_t, nanorts::whole_act::kBigMaxThreads, true>), nanorts::kernel(act_kernel<int32_t, int32_t, nanorts::whole_act::kBigMaxThreads, true>)});
+
+const nanorts::Kernels nanorts_abstraction_act_groups_kernels("nanorts_abstraction_act_groups", nanorts::whole_act::instances<nanorts::whole_act::kBigMaxThreads>([](auto slot, auto cell, auto bound) { return nanorts::kernel(act_groups_kernel<decltype(slot), decltype(cell), decltype(bound)::value>); }));
 
 }
 
@@ -1329,3 +1959,10 @@ NANORTS_HANDLER(nanorts_abstraction_act, Act,
                     .Attr<std::string_view>("build_id")
                     .Attr<int64_t>("strategy")
                     .Attr<int64_t>("trained"));
+
+NANORTS_HANDLER(nanorts_abstraction_act_groups, ActGroups,
+                ffi::Ffi::Bind()
+                    .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                    .RemainingArgs()
+                    .RemainingRets()
+                    .Attrs());

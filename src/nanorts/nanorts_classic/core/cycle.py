@@ -96,7 +96,11 @@ _COLUMN_OF_EVENT_FIELD: Final[dict[str, str]] = {
 
 _PACKED_RETAINED_ACTOR_BYTES: Final[dict[int, int]] = {2: 20, 4: 24}
 
+_PARKED_REQUEST_BYTES = 32 * 6 * np.dtype(np.int32).itemsize
+
 _SHARED_BYTES_PER_BLOCK = 48 * 1024
+
+_SHARED_LIST_BYTES = 160 * 24
 
 _ALIASED_LEAVES: Final[tuple[str, ...]] = (*_PER_SLOT_LEAVES, "entity_at")
 
@@ -113,25 +117,34 @@ _WRITTEN_LEAVES: Final[tuple[str, ...]] = (
 
 
 def fits(bucket: BucketSpec) -> bool:
-    owned_slots = PLAYER_COUNT * bucket.per_player_capacity
-    slot_bytes = SLOT_INDEX.resolve(bucket).itemsize
-    cell_bytes = CELL_INDEX.resolve(bucket).itemsize
-    per_owned_slot = 2 * slot_bytes + _PACKED_RETAINED_ACTOR_BYTES[cell_bytes]
-    return owned_slots * per_owned_slot <= _SHARED_BYTES_PER_BLOCK
+    return _list_bytes(bucket) <= _SHARED_BYTES_PER_BLOCK
 
 
 def on_device(key: Array, state: State, commands: Commands, game: GameConfig) -> StepResult:
+    return _on_device(_KERNEL_TARGET, _read_operands(key, commands, game), state, game)
+
+
+def on_device_through(target: str, command_operands: Sequence[Array], key: Array, state: State, game: GameConfig) -> StepResult:
+    return _on_device(
+        target,
+        [_random_root(key, game), *command_operands, *_content_operands(game)],
+        state,
+        game,
+    )
+
+
+def _on_device(target: str, read_operands: list[Array], state: State, game: GameConfig) -> StepResult:
     bucket = game.bucket
     leaves = _written_leaves(state)
-    read_operands = _read_operands(key, commands, game)
+    published = _output_shapes(leaves, bucket)
     outputs = kernels.call(
-        _KERNEL_TARGET,
+        target,
         [*read_operands, *leaves],
-        _output_shapes(leaves, bucket),
+        [*published, *_scratch_shapes(bucket)],
         aliases={len(read_operands) + index: index for index in range(len(_ALIASED_LEAVES))},
         attributes={"strategy": _STRATEGY_CODES[bucket.conflict_strategy]},
     )
-    return _result(state, outputs, game)
+    return _result(state, outputs[: len(published)], game)
 
 
 def on_device_groups(requests: Sequence[tuple[Array, State, Commands, GameConfig]]) -> list[StepResult]:
@@ -156,7 +169,8 @@ def on_device_groups(requests: Sequence[tuple[Array, State, Commands, GameConfig
         )
         spans.append(slice(len(results), len(results) + len(rows)))
         results.extend(
-            jax.ShapeDtypeStruct((lanes, *row.shape), row.dtype) for row in rows
+            jax.ShapeDtypeStruct((lanes, *row.shape), row.dtype)
+            for row in (*rows, *_scratch_shapes(game.bucket))
         )
     outputs = jax.ffi.ffi_call(
         _GROUPS_TARGET,
@@ -173,6 +187,97 @@ def on_device_groups(requests: Sequence[tuple[Array, State, Commands, GameConfig
         jax.vmap(_result, in_axes=(0, 0, None))(state, outputs[span], game)
         for (_, state, _, game), span in zip(requests, spans, strict=True)
     ]
+
+
+def on_device_groups_through(target: str, requests: Sequence[tuple[Array, State, Commands, GameConfig]], tails: Sequence[tuple[list[Array], list[jax.ShapeDtypeStruct], dict[int, int], dict[str, int]]]) -> list[tuple[State, StepEvents, list[Array]]]:
+    operands: list[Array] = []
+    results: list[jax.ShapeDtypeStruct] = []
+    aliases: dict[int, int] = {}
+    attributes: dict[str, int] = {}
+    spans = []
+    for group, ((key, state, commands, game), tail) in enumerate(
+        zip(requests, tails, strict=True)
+    ):
+        extra, extra_results, extra_aliases, extra_attributes = tail
+        leaves = _written_leaves(state)
+        read_operands = _group_read_operands(key, commands, game)
+        aliases.update(
+            {
+                len(operands) + len(read_operands) + index: len(results) + index
+                for index in range(len(leaves))
+            }
+        )
+        operands.extend([*read_operands, *leaves])
+        lanes = state.time.shape[0]
+        rows = _output_shapes(
+            [jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype) for leaf in leaves],
+            game.bucket,
+        )
+        core_span = slice(len(results), len(results) + len(rows))
+        results.extend(
+            jax.ShapeDtypeStruct((lanes, *row.shape), row.dtype)
+            for row in (*rows, *_scratch_shapes(game.bucket))
+        )
+        aliases.update(
+            {
+                len(operands) + operand: len(results) + result
+                for operand, result in extra_aliases.items()
+            }
+        )
+        spans.append(
+            (core_span, slice(len(results), len(results) + len(extra_results)))
+        )
+        operands.extend(extra)
+        results.extend(extra_results)
+        attributes.update(
+            {f"{name}_{group}": value for name, value in extra_attributes.items()}
+        )
+    outputs = jax.ffi.ffi_call(
+        target,
+        results,
+        input_output_aliases=aliases,
+        vmap_method="sequential",
+    )(
+        *operands,
+        build_id=kernels.build_id(),
+        strategy=_STRATEGY_CODES[requests[0][3].bucket.conflict_strategy],
+        groups=len(requests),
+        bounded=int(bool(_scratch_shapes(requests[0][3].bucket))),
+        **attributes,
+    )
+    return [
+        (
+            *jax.vmap(_acted_and_events, in_axes=(0, 0, None))(
+                state, outputs[core_span], game.bucket
+            ),
+            list(outputs[extra_span]),
+        )
+        for (_, state, _, game), (core_span, extra_span) in zip(
+            requests, spans, strict=True
+        )
+    ]
+
+
+def _acted_and_events(state: State, outputs: Sequence[Array], bucket: BucketSpec) -> tuple[State, StepEvents]:
+    written = len(_WRITTEN_LEAVES) + 1
+    return (
+        _state_from_outputs(state, outputs[:written]),
+        _events_from_outputs(outputs[written:], bucket),
+    )
+
+
+def _list_bytes(bucket: BucketSpec) -> int:
+    slot_bytes = SLOT_INDEX.resolve(bucket).itemsize
+    cell_bytes = CELL_INDEX.resolve(bucket).itemsize
+    owned = PLAYER_COUNT * bucket.per_player_capacity
+    tally_bytes = np.dtype(np.int32).itemsize * PLAYER_COUNT * (2 + ATTACK_TARGET_OWNER_COUNT + bucket.unit_type_capacity)
+    return owned * 2 * slot_bytes + max(owned * _PACKED_RETAINED_ACTOR_BYTES[cell_bytes], tally_bytes + _PARKED_REQUEST_BYTES)
+
+
+def _scratch_shapes(bucket: BucketSpec) -> list[jax.ShapeDtypeStruct]:
+    if _list_bytes(bucket) <= _SHARED_LIST_BYTES:
+        return []
+    return [jax.ShapeDtypeStruct((_list_bytes(bucket),), jnp.uint8)]
 
 
 def _written_leaves(state: State) -> list[Array]:
@@ -196,18 +301,25 @@ def _result(state: State, outputs: Sequence[Array], game: GameConfig) -> StepRes
 
 
 def _read_operands(key: Array, commands: Commands, game: GameConfig) -> list[Array]:
-    draws_randomly = game.bucket.conflict_strategy == ConflictStrategy.CANCEL_RANDOM
-    random_root = (
-        jax.random.key_data(key) if draws_randomly else jnp.zeros(2, jnp.uint32)
-    )
     return [
-        random_root,
+        _random_root(key, game),
         commands.kind,
         commands.direction,
         commands.none_duration,
         commands.target_cell,
         commands.produced_type,
         commands.request_order,
+        *_content_operands(game),
+    ]
+
+
+def _random_root(key: Array, game: GameConfig) -> Array:
+    draws_randomly = game.bucket.conflict_strategy == ConflictStrategy.CANCEL_RANDOM
+    return jax.random.key_data(key) if draws_randomly else jnp.zeros(2, jnp.uint32)
+
+
+def _content_operands(game: GameConfig) -> list[Array]:
+    return [
         game.terrain,
         jnp.asarray(unit_tables.unit_table(game)),
         jnp.asarray(unit_tables.unit_timings(game)),

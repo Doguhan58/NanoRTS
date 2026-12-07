@@ -10,6 +10,7 @@ dependencies = [
     "jaxmarl>=0.2.0, <0.3",
     "numpy",
     "imageio",
+    "pillow",
     "pygame",
     "flax>=0.12.9",
     "optax>=0.2.8",
@@ -17,10 +18,14 @@ dependencies = [
     "wandb>=0.22",
 ]
 
+[project.optional-dependencies]
+video = ["av>=19"]
+
 [project.scripts]
 play = "nanorts.play:main"
 train = "baselines.ppo:train_main"
 build_kernels = "nanorts.kernels.build:main"
+assets = "nanorts.assets:main"
 
 [build-system]
 requires = ["hatchling"]

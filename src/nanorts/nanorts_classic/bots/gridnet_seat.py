@@ -12,8 +12,8 @@ from nanorts.nanorts_classic.adapters import (
     EnvironmentState,
     episode_root,
     gridnet,
-    select,
 )
+from nanorts.nanorts_classic.adapters.lifecycle import needs_reset, reset_carry_where
 from nanorts.nanorts_classic.bots.bot import Bot, turn_key
 from nanorts.nanorts_classic.model import (
     PLAYER_COUNT,
@@ -59,7 +59,7 @@ class GridNetSeatStep[Carry]:
 
     spawn_overflowed: Array
 
-    final_observation: Array
+    final_observation: Array | None
 
     final_valid: Array
 
@@ -79,10 +79,15 @@ def step_gridnet_seat[Carry](seat_state: GridNetSeatState[Carry], actions: Array
     result = gridnet.step_against(
         seat_state.environment_state, actions, commands, game, layout=layout
     )
+    restarts = (
+        needs_reset(seat_state.environment_state, game)
+        if layout.autoreset == "next_step"
+        else result.done
+    )
     return GridNetSeatStep(
         seat_state=GridNetSeatState(
             environment_state=result.environment_state,
-            carry=select(result.done, bot.init(game), carry),
+            carry=reset_carry_where(restarts, bot.init, game, carry),
         ),
         observation=_learners(result.observation),
         reward_components=result.reward_components[_LEARNER],
@@ -93,7 +98,11 @@ def step_gridnet_seat[Carry](seat_state: GridNetSeatState[Carry], actions: Array
         winner=result.winner,
         telemetry=result.telemetry,
         spawn_overflowed=result.spawn_overflowed,
-        final_observation=result.final_observation[_LEARNER],
+        final_observation=(
+            None
+            if result.final_observation is None
+            else result.final_observation[_LEARNER]
+        ),
         final_valid=result.final_valid,
     )
 
@@ -133,7 +142,7 @@ class GridNetMixStep:
     winner: Array
     telemetry: Telemetry
     spawn_overflowed: Array
-    final_observation: Array
+    final_observation: Array | None
     final_valid: Array
 
 

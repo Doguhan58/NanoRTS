@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import sys
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import imageio.v3 as iio
 import jax
@@ -13,7 +15,7 @@ import numpy as np
 import pygame
 from jax import Array
 
-from nanorts.nanorts_classic import content, core, model, rendering
+from nanorts.nanorts_classic import animation, content, core, model, rendering
 
 DEFAULT_MAP = content.shipped_map("basesWorkers8x8")
 
@@ -52,6 +54,9 @@ STYLES: dict[str, str] = {
 }
 RESET = "\033[0m"
 COLOUR = sys.stdout.isatty()
+
+GIF_TICK_MS = 10
+GIF_SHORTEST_FRAME_MS = 20
 
 Stepper = Callable[
     [Array, model.State, model.Commands, model.GameConfig], model.StepResult
@@ -382,10 +387,73 @@ def transitions(was: Readback, now: Readback, requests: Mapping[int, Request], b
     return lines
 
 
+def wall_ms() -> float:
+    return time.monotonic() * 1000
+
+
+def host_snapshot(state: model.State) -> animation.Snapshot:
+    return animation.Snapshot(*(np.asarray(leaf) for leaf in animation.snapshot(state)))
+
+
+@dataclasses.dataclass
+class Picture:
+    assets: animation.AnimationAssets
+    zoom: int
+    now: animation.Snapshot
+    clock: Callable[[], float] = wall_ms
+    was: animation.Snapshot | None = None
+    scene: animation.Scene = dataclasses.field(default_factory=animation.Scene)
+    stepped_at: float = 0.0
+    reached: bool = True
+    rested: bool = True
+
+    def start(self, state: model.State) -> None:
+        self.was, self.now, self.scene = None, host_snapshot(state), animation.Scene()
+        self.reached = self.rested = True
+
+    def step(self, before: model.State, state: model.State) -> None:
+        moment = self.clock()
+        self.settle(moment)
+        self.was, self.now = host_snapshot(before), host_snapshot(state)
+        self.stepped_at, self.reached, self.rested = moment, False, False
+
+    def pause(self) -> None:
+        self.settle(self.clock())
+
+    def settle(self, moment: float) -> None:
+        if not self.reached:
+            self.scene = animation.advance(self.assets, self.was, self.now, moment, self.scene)
+            self.reached = True
+
+    def frame(self, speed: float, marks: animation.Marks) -> np.ndarray:
+        moment = self.clock()
+        fraction = 1.0 if self.reached else min((moment - self.stepped_at) * speed / 1000, 1.0)
+        was = self.was
+
+        if fraction >= 1:
+            self.settle(moment)
+            was = animation.finished(was, self.now) if self.rested and was is not None else was
+            self.rested = True
+
+        return animation.draw(self.assets, was, self.now, fraction, moment, self.scene, marks, self.zoom)
+
+
+def ordered_cell(request: Request, cell: int, width: int) -> tuple[int, int] | None:
+    if request.kind == model.KIND_ATTACK:
+        return cell_xy(request.target_cell, width)
+
+    if request.kind == model.KIND_NONE or request.direction == model.ABSENT:
+        return None
+
+    x, y = cell_xy(cell, width)
+    dx, dy = model.DIRECTION_OFFSETS[request.direction]
+    return x + dx, y + dy
+
+
 @dataclasses.dataclass
 class Session:
     game: model.GameConfig
-    assets: rendering.RenderAssets
+    assets: rendering.RenderAssets | None
     key: Array
     state: model.State
     view: Readback
@@ -402,9 +470,11 @@ class Session:
     opponent: bool = False
     speed: float = 4.0
     record: Path = Path("play.gif")
-    fps: int = 12
+    fps: int = 25
     frames: list[np.ndarray] | None = None
+    recording_since: float = 0.0
     generator: np.random.Generator = dataclasses.field(default_factory=lambda: np.random.default_rng(0))
+    picture: Picture | None = None
 
     @property
     def bucket(self) -> model.BucketSpec:
@@ -418,6 +488,10 @@ class Session:
         self.view = self.look(self.state)
         self.requests.clear()
         self.selected = None
+
+        if self.picture is not None:
+            self.picture.start(self.state)
+
         say("episode reset to cycle 0", "head")
         reached = self.boundary()
 
@@ -448,6 +522,20 @@ class Session:
         self.requests[self.selected] = request
         asked = asked_for(request, self.bucket.width)
         say(f"queued   p{placement[0]} s#{placement[1]}  {asked}", "muted")
+
+    def marks(self) -> animation.Marks:
+        view = self.view
+        orders = {}
+
+        for slot, request in self.requests.items():
+            cell = ordered_cell(request, int(view.cell[slot]), self.bucket.width) if view.active[slot] else None
+
+            if cell is not None:
+                orders[int(view.birth[slot])] = cell
+
+        slot = self.selected
+        selected = int(view.birth[slot]) if slot is not None and view.active[slot] else None
+        return animation.Marks(selected, MappingProxyType(orders))
 
     def boundary(self) -> str | None:
         if bool(self.state.game_over):
@@ -482,10 +570,14 @@ class Session:
 
         commands = commands_of(requests, self.bucket)
         was = self.view
+        before = self.state
         result = self.stepper(self.key, self.state, commands, self.game)
         self.state = result.next_state
         self.view = self.look(self.state)
         self.requests.clear()
+
+        if self.picture is not None:
+            self.picture.step(before, self.state)
         lines = transitions(was, self.view, requests, self.bucket)
 
         if bool(result.terminated) or bool(result.truncated):
@@ -627,14 +719,29 @@ class Board:
             f"commanding p{session.player} - {mode}")
 
     def frame(self) -> np.ndarray:
+        picture = self.session.picture
+
+        if picture is not None:
+            return picture.frame(self.session.speed, self.session.marks())
+
         return np.asarray(self.session.renderer(self.session.state, self.session.game, self.session.assets))
 
     def draw(self) -> None:
         image = self.frame()
         self.screen.blit(pygame.surfarray.make_surface(image.transpose(1, 0, 2)), (0, 0))
-        self.draw_marks()
+
+        if self.session.picture is None:
+            self.draw_marks()
+
         self.retitle()
         pygame.display.flip()
+
+    def pixels(self) -> np.ndarray:
+        return np.ascontiguousarray(pygame.surfarray.array3d(self.screen).transpose(1, 0, 2))
+
+    def pause(self) -> None:
+        if self.session.picture is not None:
+            self.session.picture.pause()
 
     def cell_rect(self, cell: int) -> pygame.Rect:
         x, y = cell_xy(cell, self.session.bucket.width)
@@ -712,7 +819,19 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--cycles-per-second", type=float, default=4.0)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--record", type=Path, default=Path("play.gif"))
-    parser.add_argument("--fps", type=int, default=12)
+    parser.add_argument(
+        "--fps",
+        type=int,
+        default=25,
+        help="how many times a second of wall time the recording key captures the window")
+    parser.add_argument(
+        "--asset-set",
+        default="medieval",
+        help="the animated window's Asset set: a built-in name or a folder")
+    parser.add_argument(
+        "--tiles",
+        action="store_true",
+        help="show the static picture of the Tile set, which the Pixel observation draws")
     parser.add_argument(
         "--self-check",
         type=int,
@@ -729,7 +848,7 @@ def build_session(arguments: argparse.Namespace) -> Session:
         utt=arguments.utt,
         conflict_strategy=arguments.conflict_strategy,
         max_cycles=arguments.max_cycles)
-    assets = rendering.prepare_assets(game.bucket, cell_pixels=arguments.cell_pixels)
+    assets = rendering.prepare_assets(game.bucket, cell_pixels=arguments.cell_pixels) if arguments.tiles else None
     key = jax.random.key(arguments.seed)
     legality = jax.jit(core.legal_commands)
     state = core.reset(key, game)
@@ -748,13 +867,57 @@ def build_session(arguments: argparse.Namespace) -> Session:
         generator=np.random.default_rng(arguments.seed))
 
 
+def recording_refusal(fps: int) -> str | None:
+    if fps > 0 and (1000 / fps) % GIF_TICK_MS == 0 and 1000 / fps >= GIF_SHORTEST_FRAME_MS:
+        return None
+
+    frame_ms = f"{1000 / fps:.4g} ms" if fps > 0 else "no frame time"
+    return (
+        f"--fps {fps} gives the recording a frame time of {frame_ms}, which a GIF "
+        f"cannot store: a GIF frame lasts a whole multiple of {GIF_TICK_MS} ms, from "
+        f"{GIF_SHORTEST_FRAME_MS} ms up. Use 50, 25, 20, 10, 5, 4, 2 or 1.")
+
+
+def animated_picture(session: Session, arguments: argparse.Namespace) -> Picture | str:
+    try:
+        assets = animation.prepare_assets(session.game, arguments.asset_set)
+    except animation.AssetSetError as error:
+        return f"--asset-set {arguments.asset_set} is refused: {error}"
+
+    if arguments.cell_pixels < assets.cell or arguments.cell_pixels % assets.cell:
+        return (
+            f"--cell-pixels {arguments.cell_pixels} is not a whole multiple of the "
+            f"{assets.cell}-pixel cell of the Asset set {arguments.asset_set}: the "
+            f"animated window enlarges the set's pixels by a whole factor")
+
+    return Picture(assets, arguments.cell_pixels // assets.cell, host_snapshot(session.state))
+
+
 def self_check(session: Session, cycles: int) -> int:
     start = session.view.time
     before = session.view.cell.copy()
     lines: list[tuple[str, str]] = []
-    for _ in range(cycles):
+    picture = session.picture
+    period = 1000 / session.speed
+    moment = 0.0
+    first: np.ndarray | None = None
+    drawn = changed = 0
+
+    if picture is not None:
+        picture.clock = lambda: moment
+        first = picture.frame(session.speed, session.marks())
+        drawn = 1
+
+    for index in range(cycles):
         session.requests.update(patrolling(session.view, session.bucket))
+        moment = index * period
         lines = session.advance()
+
+        if picture is not None:
+            for share in (0.5, 1.0):
+                moment = (index + share) * period
+                drawn += 1
+                changed += not np.array_equal(picture.frame(session.speed, session.marks()), first)
 
     moved = int(np.sum((session.view.cell != before) & session.view.active))
     elapsed = session.view.time - start
@@ -763,6 +926,9 @@ def self_check(session: Session, cycles: int) -> int:
 
     report_status(session)
     say(f"self-check: {elapsed} cycles, {moved} units at a new cell")
+
+    if picture is not None:
+        say(f"self-check: {drawn} animated frames drawn, {changed} differ from the first")
 
     if elapsed != cycles:
         print(f"FAILED: clock advanced {elapsed}, expected {cycles}", file=sys.stderr)
@@ -773,6 +939,12 @@ def self_check(session: Session, cycles: int) -> int:
             f"FAILED: no MOVE completed in {cycles} cycles - the shortest "
             f"moveTime in either supported table is 8, so a shorter run than "
             f"that proves nothing",
+            file=sys.stderr)
+        return 1
+
+    if picture is not None and changed == 0:
+        print(
+            f"FAILED: none of the {drawn} animated frames differs from the first",
             file=sys.stderr)
         return 1
 
@@ -826,6 +998,10 @@ def handle_key(session: Session, board: Board, event: pygame.event.Event) -> boo
 
     if key == pygame.K_RETURN:
         session.running = not session.running
+
+        if not session.running:
+            board.pause()
+
         say(f"{'running' if session.running else 'paused'}", "head")
         return True
 
@@ -895,24 +1071,32 @@ def handle_key(session: Session, board: Board, event: pygame.event.Event) -> boo
         return True
 
     if key == pygame.K_g:
-        iio.imwrite("play-frame.png", board.frame(), extension=".png")
+        iio.imwrite("play-frame.png", board.pixels(), extension=".png")
         say("wrote play-frame.png", "muted")
         return True
 
     if key == pygame.K_m:
-        toggle_recording(session, board)
+        toggle_recording(session)
         return True
 
     return True
 
 
-def toggle_recording(session: Session, board: Board) -> None:
+def toggle_recording(session: Session) -> None:
     if session.frames is None:
-        session.frames = [board.frame()]
+        session.frames = []
+        session.recording_since = wall_ms()
         say("recording", "head")
         return
 
     write_recording(session)
+
+
+def capture(session: Session, board: Board, moment: float) -> None:
+    due = int((moment - session.recording_since) * session.fps // 1000) + 1 - len(session.frames)
+
+    if due > 0:
+        session.frames.extend([board.pixels()] * due)
 
 
 def write_recording(session: Session) -> None:
@@ -943,10 +1127,25 @@ def handle_click(session: Session, board: Board, position: tuple[int, int]) -> N
 
 def main() -> int:
     arguments = parse_arguments()
+    refusal = recording_refusal(arguments.fps)
+
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        return 1
+
     jax.config.update("jax_platforms", arguments.device)
     say("compiling the cycle...", "muted")
     session = build_session(arguments)
     report_configuration(session, arguments.map)
+
+    if not arguments.tiles:
+        picture = animated_picture(session, arguments)
+
+        if isinstance(picture, str):
+            print(picture, file=sys.stderr)
+            return 1
+
+        session.picture = picture
 
     if arguments.self_check:
         return self_check(session, arguments.self_check)
@@ -983,10 +1182,11 @@ def main() -> int:
                 elapsed = 0.0
                 step_and_report(session)
 
-        if session.frames is not None:
-            session.frames.append(board.frame())
-
         board.draw()
+
+        if session.frames is not None:
+            capture(session, board, wall_ms())
+
         clock.tick(60)
 
     write_recording(session)

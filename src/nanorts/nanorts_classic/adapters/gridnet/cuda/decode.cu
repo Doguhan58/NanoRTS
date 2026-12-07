@@ -3,11 +3,15 @@
 #include <string>
 #include <type_traits>
 
+#include "../../../core/cuda/board.cuh"
+#include "../../../core/kinds/cuda/move.cuh"
+#include "../../../core/kinds/cuda/produce.cuh"
 #include "nanorts_ffi.cuh"
 
 namespace {
 
 namespace ffi = xla::ffi;
+namespace core = nanorts::classic::core;
 
 constexpr int32_t kAbsent = -1;
 constexpr int32_t kKindNone = 0;
@@ -54,7 +58,7 @@ __host__ __device__ inline int64_t warp_words(const Extents& size) {
     return 2 * words(size.domain()) + words(size.cells()) + 2 * words(size.capacity) + 2 * static_cast<int64_t>(size.capacity);
 }
 
-template <typename Cell>
+template <typename Slot, typename Cell>
 struct Operands {
     const int32_t* actions;
     const int32_t* birth;
@@ -63,11 +67,13 @@ struct Operands {
     const int8_t* pending_direction;
     const int8_t* pending_produced_type;
     const int32_t* resources;
-    const bool* move_direction;
-    const bool* produce_direction;
-    const bool* produce_type;
+    const int8_t* unit_type;
+    const int8_t* owner;
+    const Slot* entity_at;
+    const uint8_t* terrain;
+    const int32_t* table;
     const int32_t* unit_cost;
-    int64_t actions_stride, birth_stride, pending_kind_stride, cell_stride, pending_direction_stride, pending_produced_type_stride, resources_stride, move_direction_stride, produce_direction_stride, produce_type_stride, unit_cost_stride;
+    int64_t actions_stride, birth_stride, pending_kind_stride, cell_stride, pending_direction_stride, pending_produced_type_stride, resources_stride, unit_type_stride, owner_stride, entity_at_stride, terrain_stride, table_stride, unit_cost_stride;
 };
 
 struct Results {
@@ -206,8 +212,20 @@ __device__ void mark_fillers(const int32_t* birth, const int8_t* pending_kind, c
     __syncwarp();
 }
 
-template <typename Cell>
-__global__ void decode_lanes(Operands<Cell> operands, Results results, Extents size, int64_t lanes) {
+template <typename Slot>
+__device__ bool claim_is_legal(const core::Board<Slot>& board, const core::UnitTable& table, const int32_t* balances, int slot, int unit_cell, const DecodedRow& decoded) {
+    const core::Actor actor{clamp(board.unit_type[slot], 0, board.types - 1), board.owner[slot], 0};
+    const core::Neighbour adjacent = core::neighbour(board, unit_cell, clamp(decoded.direction, 0, kDirections - 1));
+
+    if (decoded.kind == kKindMove) {
+        return core::move_is_valid(table, actor, adjacent);
+    }
+
+    return core::produce_is_valid(table, actor, adjacent, balances[clamp(actor.owner, 0, kPlayers - 1)], clamp(decoded.produced_type, 0, board.types - 1));
+}
+
+template <typename Slot, typename Cell>
+__global__ void decode_lanes(Operands<Slot, Cell> operands, Results results, Extents size, int64_t lanes) {
     extern __shared__ uint32_t shared[];
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
@@ -233,9 +251,8 @@ __global__ void decode_lanes(Operands<Cell> operands, Results results, Extents s
     const int8_t* pending_direction = operands.pending_direction + environment * operands.pending_direction_stride;
     const int8_t* pending_produced_type = operands.pending_produced_type + environment * operands.pending_produced_type_stride;
     const int32_t* balances = operands.resources + environment * operands.resources_stride;
-    const bool* move_direction = operands.move_direction + environment * operands.move_direction_stride;
-    const bool* produce_direction = operands.produce_direction + environment * operands.produce_direction_stride;
-    const bool* produce_type = operands.produce_type + environment * operands.produce_type_stride;
+    const core::Board<Slot> board{size.width, size.height, size.entities(), size.types, operands.entity_at + environment * operands.entity_at_stride, operands.terrain + environment * operands.terrain_stride, operands.unit_type + environment * operands.unit_type_stride, operands.owner + environment * operands.owner_stride};
+    const core::UnitTable table{operands.table + environment * operands.table_stride, size.types};
     const int32_t* unit_cost = operands.unit_cost + environment * operands.unit_cost_stride;
 
     for (int word = lane; word < words(domain); word += 32) {
@@ -350,10 +367,7 @@ __global__ void decode_lanes(Operands<Cell> operands, Results results, Extents s
                     command[5] = below(survived, source_rank);
 
                     if (player + 1 < kPlayers && claims(decoded.kind)) {
-                        const int known_direction = clamp(decoded.direction, 0, kDirections - 1);
-                        const bool legal = decoded.kind == kKindMove ? move_direction[local * kDirections + known_direction] : produce_direction[local * kDirections + known_direction] && produce_type[local * size.types + clamp(decoded.produced_type, 0, size.types - 1)];
-
-                        if (legal) {
+                        if (claim_is_legal(board, table, balances, slot, unit_cell, decoded)) {
                             const int index = decoded.position + size.width;
 
                             if (index >= 0 && index < domain - 1) {
@@ -400,16 +414,16 @@ int64_t stride(const ffi::AnyBuffer& buffer, int64_t lanes, int64_t row) {
     return -1;
 }
 
-template <typename Cell>
-ffi::Error launch(cudaStream_t stream, Operands<Cell> operands, Results results, const Extents& size, int64_t lanes) {
+template <typename Slot, typename Cell>
+ffi::Error launch(cudaStream_t stream, Operands<Slot, Cell> operands, Results results, const Extents& size, int64_t lanes) {
     const int64_t per_warp = warp_words(size) * 4;
     const int warps = static_cast<int>(std::min<int64_t>(kMaxWarpsPerBlock, std::max<int64_t>(1, kSharedLimit / per_warp)));
     const int64_t blocks = (lanes + warps - 1) / warps;
-    decode_lanes<Cell><<<static_cast<unsigned>(blocks), warps * 32, static_cast<size_t>(warps * per_warp), stream>>>(operands, results, size, lanes);
+    decode_lanes<Slot, Cell><<<static_cast<unsigned>(blocks), warps * 32, static_cast<size_t>(warps * per_warp), stream>>>(operands, results, size, lanes);
     return nanorts::launched();
 }
 
-ffi::Error GridnetDecode(cudaStream_t stream, ffi::AnyBuffer actions, ffi::AnyBuffer birth, ffi::AnyBuffer pending_kind, ffi::AnyBuffer cell, ffi::AnyBuffer pending_direction, ffi::AnyBuffer pending_produced_type, ffi::AnyBuffer player_resources, ffi::AnyBuffer move_direction, ffi::AnyBuffer produce_direction, ffi::AnyBuffer produce_type, ffi::AnyBuffer unit_cost, ffi::Result<ffi::AnyBuffer> kind, ffi::Result<ffi::AnyBuffer> direction, ffi::Result<ffi::AnyBuffer> none_duration, ffi::Result<ffi::AnyBuffer> target_cell, ffi::Result<ffi::AnyBuffer> produced_type, ffi::Result<ffi::AnyBuffer> request_order, std::string_view build_id, int64_t height, int64_t width, int64_t neutral, int64_t capacity, int64_t types, int64_t costs, int64_t side, int64_t shared_words) {
+ffi::Error GridnetDecode(cudaStream_t stream, ffi::AnyBuffer actions, ffi::AnyBuffer birth, ffi::AnyBuffer pending_kind, ffi::AnyBuffer cell, ffi::AnyBuffer pending_direction, ffi::AnyBuffer pending_produced_type, ffi::AnyBuffer player_resources, ffi::AnyBuffer unit_type, ffi::AnyBuffer owner, ffi::AnyBuffer entity_at, ffi::AnyBuffer terrain, ffi::AnyBuffer table, ffi::AnyBuffer unit_cost, ffi::Result<ffi::AnyBuffer> kind, ffi::Result<ffi::AnyBuffer> direction, ffi::Result<ffi::AnyBuffer> none_duration, ffi::Result<ffi::AnyBuffer> target_cell, ffi::Result<ffi::AnyBuffer> produced_type, ffi::Result<ffi::AnyBuffer> request_order, std::string_view build_id, int64_t height, int64_t width, int64_t neutral, int64_t capacity, int64_t types, int64_t costs, int64_t side, int64_t shared_words) {
     if (ffi::Error error = nanorts::check_build_id(build_id); error.failure()) {
         return error;
     }
@@ -448,9 +462,9 @@ ffi::Error GridnetDecode(cudaStream_t stream, ffi::AnyBuffer actions, ffi::AnyBu
         const char* name;
     };
 
-    int64_t strides[11];
+    int64_t strides[13];
     const int64_t entities = e.entities();
-    const Expected expected[11] = {
+    const Expected expected[13] = {
         {&actions, ffi::DataType::S32, kPlayers * int64_t{e.cells()} * kFactors, &strides[0], "actions"},
         {&birth, ffi::DataType::S32, entities, &strides[1], "birth"},
         {&pending_kind, ffi::DataType::S8, entities, &strides[2], "pending_kind"},
@@ -458,10 +472,12 @@ ffi::Error GridnetDecode(cudaStream_t stream, ffi::AnyBuffer actions, ffi::AnyBu
         {&pending_direction, ffi::DataType::S8, entities, &strides[4], "pending_direction"},
         {&pending_produced_type, ffi::DataType::S8, entities, &strides[5], "pending_produced_type"},
         {&player_resources, ffi::DataType::S32, kPlayers, &strides[6], "player_resources"},
-        {&move_direction, ffi::DataType::PRED, capacity * kDirections, &strides[7], "move_direction"},
-        {&produce_direction, ffi::DataType::PRED, capacity * kDirections, &strides[8], "produce_direction"},
-        {&produce_type, ffi::DataType::PRED, capacity * types, &strides[9], "produce_type"},
-        {&unit_cost, ffi::DataType::S32, costs, &strides[10], "unit_cost"},
+        {&unit_type, ffi::DataType::S8, entities, &strides[7], "unit_type"},
+        {&owner, ffi::DataType::S8, entities, &strides[8], "owner"},
+        {&entity_at, entity_at.element_type(), e.cells(), &strides[9], "entity_at"},
+        {&terrain, ffi::DataType::PRED, e.cells(), &strides[10], "terrain"},
+        {&table, ffi::DataType::S32, types * (core::kProduces + types), &strides[11], "table"},
+        {&unit_cost, ffi::DataType::S32, costs, &strides[12], "unit_cost"},
     };
 
     for (const Expected& operand : expected) {
@@ -472,9 +488,10 @@ ffi::Error GridnetDecode(cudaStream_t stream, ffi::AnyBuffer actions, ffi::AnyBu
         }
     }
 
-    auto fill = [&](auto typed_cell) {
+    auto fill = [&](auto typed_slot, auto typed_cell) {
+        using Slot = std::remove_const_t<std::remove_pointer_t<decltype(typed_slot)>>;
         using Cell = std::remove_const_t<std::remove_pointer_t<decltype(typed_cell)>>;
-        Operands<Cell> in;
+        Operands<Slot, Cell> in;
         in.actions = static_cast<const int32_t*>(actions.untyped_data());
         in.birth = static_cast<const int32_t*>(birth.untyped_data());
         in.pending_kind = static_cast<const int8_t*>(pending_kind.untyped_data());
@@ -482,9 +499,11 @@ ffi::Error GridnetDecode(cudaStream_t stream, ffi::AnyBuffer actions, ffi::AnyBu
         in.pending_direction = static_cast<const int8_t*>(pending_direction.untyped_data());
         in.pending_produced_type = static_cast<const int8_t*>(pending_produced_type.untyped_data());
         in.resources = static_cast<const int32_t*>(player_resources.untyped_data());
-        in.move_direction = static_cast<const bool*>(move_direction.untyped_data());
-        in.produce_direction = static_cast<const bool*>(produce_direction.untyped_data());
-        in.produce_type = static_cast<const bool*>(produce_type.untyped_data());
+        in.unit_type = static_cast<const int8_t*>(unit_type.untyped_data());
+        in.owner = static_cast<const int8_t*>(owner.untyped_data());
+        in.entity_at = typed_slot;
+        in.terrain = static_cast<const uint8_t*>(terrain.untyped_data());
+        in.table = static_cast<const int32_t*>(table.untyped_data());
         in.unit_cost = static_cast<const int32_t*>(unit_cost.untyped_data());
         in.actions_stride = strides[0];
         in.birth_stride = strides[1];
@@ -493,30 +512,45 @@ ffi::Error GridnetDecode(cudaStream_t stream, ffi::AnyBuffer actions, ffi::AnyBu
         in.pending_direction_stride = strides[4];
         in.pending_produced_type_stride = strides[5];
         in.resources_stride = strides[6];
-        in.move_direction_stride = strides[7];
-        in.produce_direction_stride = strides[8];
-        in.produce_type_stride = strides[9];
-        in.unit_cost_stride = strides[10];
+        in.unit_type_stride = strides[7];
+        in.owner_stride = strides[8];
+        in.entity_at_stride = strides[9];
+        in.terrain_stride = strides[10];
+        in.table_stride = strides[11];
+        in.unit_cost_stride = strides[12];
         return launch(stream, in, out, e, lanes);
     };
 
-    switch (cell.element_type()) {
+    auto with_cell = [&](auto typed_slot) {
+        switch (cell.element_type()) {
+            case ffi::DataType::S16:
+                return fill(typed_slot, static_cast<const int16_t*>(cell.untyped_data()));
+            case ffi::DataType::S32:
+                return fill(typed_slot, static_cast<const int32_t*>(cell.untyped_data()));
+            default:
+                return ffi::Error::InvalidArgument("nanorts_classic_gridnet_decode: cell is int16 or int32");
+        }
+    };
+
+    switch (entity_at.element_type()) {
         case ffi::DataType::S16:
-            return fill(static_cast<const int16_t*>(cell.untyped_data()));
+            return with_cell(static_cast<const int16_t*>(entity_at.untyped_data()));
         case ffi::DataType::S32:
-            return fill(static_cast<const int32_t*>(cell.untyped_data()));
+            return with_cell(static_cast<const int32_t*>(entity_at.untyped_data()));
         default:
-            return ffi::Error::InvalidArgument("nanorts_classic_gridnet_decode: cell is int16 or int32");
+            return ffi::Error::InvalidArgument("nanorts_classic_gridnet_decode: entity_at is int16 or int32");
     }
 }
 
-const nanorts::Kernels nanorts_classic_gridnet_decode_kernels("nanorts_classic_gridnet_decode", {nanorts::kernel(decode_lanes<int16_t>), nanorts::kernel(decode_lanes<int32_t>)});
+const nanorts::Kernels nanorts_classic_gridnet_decode_kernels("nanorts_classic_gridnet_decode", {nanorts::kernel(decode_lanes<int16_t, int16_t>), nanorts::kernel(decode_lanes<int16_t, int32_t>), nanorts::kernel(decode_lanes<int32_t, int16_t>), nanorts::kernel(decode_lanes<int32_t, int32_t>)});
 
 }
 
 NANORTS_HANDLER(nanorts_classic_gridnet_decode, GridnetDecode,
                 ffi::Ffi::Bind()
                     .Ctx<ffi::PlatformStream<cudaStream_t>>()
+                    .Arg<ffi::AnyBuffer>()
+                    .Arg<ffi::AnyBuffer>()
                     .Arg<ffi::AnyBuffer>()
                     .Arg<ffi::AnyBuffer>()
                     .Arg<ffi::AnyBuffer>()

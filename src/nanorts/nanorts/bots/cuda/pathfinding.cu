@@ -21,11 +21,11 @@ __global__ void __launch_bounds__(kThreads) search_kernel(Rows<bool> free, Rows<
     extern __shared__ uint64_t shared[];
     const int64_t lane = blockIdx.x;
     const int cells = width * height;
-    nanorts::astar::Scratch scratch = nanorts::astar::Scratch::carve(shared, cells);
+    nanorts::astar::CompactScratch scratch = nanorts::astar::CompactScratch::carve(shared, cells);
     const bool* searched = free.data + lane * free.stride;
 
     for (int cell = threadIdx.x; cell < cells; cell += blockDim.x) {
-        scratch.clear(cell, searched[cell]);
+        scratch.state[cell] = searched[cell] ? nanorts::astar::kFree : 0;
     }
 
     __syncthreads();
@@ -34,7 +34,7 @@ __global__ void __launch_bounds__(kThreads) search_kernel(Rows<bool> free, Rows<
         return;
     }
 
-    const nanorts::astar::Path path = nanorts::astar::search(scratch, start.data[lane * start.stride], target.data[lane * target.stride], range.data[lane * range.stride], width, height);
+    const nanorts::astar::Path path = nanorts::astar::compact_search(scratch, start.data[lane * start.stride], target.data[lane * target.stride], range.data[lane * range.stride], width, height);
     int32_t* answer = out + lane * kAnswer;
     answer[0] = path.found;
     answer[1] = path.step;
@@ -60,12 +60,12 @@ ffi::Error Search(cudaStream_t stream, ffi::AnyBuffer free, ffi::AnyBuffer start
 
     const int64_t lanes = nanorts::lanes(*out);
     const int64_t cells = width * height;
-    const int64_t shared = cells * nanorts::astar::kScratchBytesPerCell;
+    const int64_t shared = nanorts::astar::compact_bytes(cells);
 
-    if (width <= 0 || height <= 0 || shared > kSharedLimit || static_cast<int64_t>(out->element_count()) != lanes * kAnswer) {
+    if (width <= 0 || height <= 0 || width > nanorts::astar::kMaxSide || height > nanorts::astar::kMaxSide || shared > kSharedLimit || static_cast<int64_t>(out->element_count()) != lanes * kAnswer) {
         return ffi::Error::InvalidArgument(
-            "the result is one four-field answer per lane, over a field whose search "
-            "fits one block's shared memory");
+            "the result is one four-field answer per lane, over a field at most 255 cells "
+            "wide and high whose search fits one block's shared memory");
     }
 
     if (lanes == 0) {

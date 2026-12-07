@@ -1,0 +1,7 @@
+ground_shadow = "#263320"
+
+[owner]
+drawn   = ["#0a559c", "#0c7bdc", "#6db6f7"]
+neutral = ["#7d8a96", "#adbbc7", "#dbe4ec"]
+player0 = ["#0a559c", "#0c7bdc", "#6db6f7"]
+player1 = ["#8f2222", "#d23b33", "#ee6a5a"]
